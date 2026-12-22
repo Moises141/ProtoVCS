@@ -1,23 +1,118 @@
 # ProtoVCS
 
-ProtoVCS is an experimental decentralized version control system (VCS) built in Rust. Inspired by Git but designed for privacy and decentralization, it uses cryptographic identities (Ed25519) for secure, pseudonymous collaboration. Nodes form a network with roles (Host, Gate, Member) and support basic VCS operations alongside peer-to-peer features like signed pushes and permission controls. It's still in early development—think of it as a prototype for a more sovereign future of code sharing.
+ProtoVCS is an experimental decentralized version control system (VCS) built in Rust. Inspired by Git and designed around cryptographic identity, it uses Ed25519 keypairs for signed actions, SHA-256 content-addressed object storage, and role-based peer networking (`Host`, `Gate`, `Member`).
 
 ## Key Features
-- **Cryptographic Security**: Every node has a unique Ed25519 keypair for signing commits, pushes, and network actions.
-- **Decentralized Networking**: Nodes join via handshake, vote on roles, and exchange data over HTTP (with plans for gossip and anonymity layers).
-- **Git-Like Workflow**: Basic `init`, `add`, `commit`, and `status` commands, with object storage for blobs, trees, and commits.
-- **Permissions & Push**: Control read/write/push access; secure file pushes with signature and hash verification.
-- **Testing Focus**: Comes with PowerShell scripts for verifying security (e.g., tamper detection, authorization).
-- **Roadmap-Driven**: See the Roadmap.md for upcoming features like full decentralization and anonymity.
+
+- **Cryptographic Identities:** Every node generates a unique Ed25519 keypair (`.protovcs/identity.key`) for signing commits, pushes, votes, permissions, and shutdown requests.
+- **Git-Like Local Workflow:** `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, and `checkout` backed by content-addressed SHA-256 blobs, trees, and commits.
+- **Hardened Object & Working-Tree Handling:** Atomic temp-file writes, strict 64-character SHA-256 hash validation, path-traversal and symlink guards, untracked-file collision checks during `checkout`, and cycle detection during `log`.
+- **Peer Networking & Security Controls:** Axum HTTP node server with nonce-based `/handshake` + `/join` (expired challenge pruning and replay rejection), role-gated permissions and shutdown, self-vote and unregistered-candidate guards, body-size limits (16 MiB), Windows reserved-filename sanitization, and SHA-256 tamper detection on `/push`.
+- **Cross-Platform Rust Tests:** Unit and end-to-end integration test suites under `src/` and `tests/` that run identically on Windows, Linux, and macOS via `cargo test`.
 
 ## Project Structure
-- **`src/main.rs`**: CLI entry point; handles commands like init, add, commit, and network ops.
-- **`src/network.rs`**: Networking logic, including Axum server, handshake, join/vote handlers, permissions, and push endpoint.
-- **`src/objects.rs`**: Defines core VCS objects (Index, Tree, Commit) with serialization and hashing.
-- **`src/status.rs`**: Implements `status` command to show staged/unstaged/untracked changes.
-- **`.protovcs/`** (runtime dir): Stores objects, refs, identity.key, index, and registry.json.
-- **Tests**: PowerShell scripts in root (e.g., `test-push-tamper.ps1`) for automated verification.
+
+```text
+ProtoVCS/
+├── src/
+│   ├── main.rs       # CLI entry point (init, add, commit, status, log, reset, restore, branch, checkout, network ops)
+│   ├── objects.rs    # Index, Tree, Commit, SHA-256 hashing, atomic object I/O, HEAD resolution
+│   ├── status.rs     # Staged, unstaged, and untracked change detection
+│   ├── log.rs        # Cycle-safe commit history traversal and formatting
+│   └── network.rs    # Axum server, Ed25519 verification, registry persistence, and HTTP handlers
+├── tests/
+│   ├── cli_workflow.rs       # End-to-end CLI workflow integration tests
+│   └── network_security.rs   # Live-server networking, auth, replay, tamper, traversal, and concurrency tests
+├── Cargo.toml
+├── README.md
+└── Roadmap.md
+```
+
+Runtime metadata is stored inside `.protovcs/` (`objects/`, `refs/heads/`, `HEAD`, `index`, `identity.key`, `registry.json`). Received pushed files are written atomically to `received/`.
 
 ## Installation
-ProtoVCS is a Rust binary. Clone the repo and build with Cargo:
 
+Clone the repository and build with Cargo:
+
+```bash
+git clone https://github.com/Moises141/ProtoVCS.git
+cd ProtoVCS
+cargo build --release
+```
+
+The compiled binary will be available at `target/release/ProtoVCS` (or `target\release\ProtoVCS.exe` on Windows).
+
+## Local VCS Usage
+
+```bash
+# Initialize a repository
+./target/release/ProtoVCS init
+
+# Stage files or directories (including deletions inside a directory)
+./target/release/ProtoVCS add .
+./target/release/ProtoVCS status
+
+# Commit staged changes
+./target/release/ProtoVCS commit -m "Initial commit"
+
+# View history
+./target/release/ProtoVCS log
+./target/release/ProtoVCS log --oneline
+
+# Unstage or restore files
+./target/release/ProtoVCS reset path/to/file
+./target/release/ProtoVCS restore path/to/file
+
+# Create, list, and switch branches (or checkout a 64-char commit hash)
+./target/release/ProtoVCS branch
+./target/release/ProtoVCS branch feature
+./target/release/ProtoVCS checkout feature
+```
+
+## Networking Usage
+
+```bash
+# Inspect this node's Ed25519 public key
+./target/release/ProtoVCS whoami
+
+# Start a node server (registers itself as Host if no Host exists yet)
+./target/release/ProtoVCS serve 3333
+
+# Enable remote pushes on the Host node
+./target/release/ProtoVCS permissions --allow-push true --address http://127.0.0.1:3333
+
+# Join from another initialized node directory
+./target/release/ProtoVCS join http://127.0.0.1:3333
+
+# Push a signed, SHA-256-verified file
+./target/release/ProtoVCS push path/to/file.txt http://127.0.0.1:3333
+
+# Vote to promote a registered Member to Gate
+./target/release/ProtoVCS vote <member_pub_key_hex> http://127.0.0.1:3333
+
+# Gracefully shut down the Host server
+./target/release/ProtoVCS shutdown http://127.0.0.1:3333
+```
+
+## Running Tests
+
+Run all unit and integration tests across platforms:
+
+```bash
+cargo test
+```
+
+Run an individual integration suite:
+
+```bash
+cargo test --test cli_workflow
+cargo test --test network_security
+```
+
+## Security Notes
+
+ProtoVCS is an early-stage prototype. While object integrity, signature verification, replay protection, and permission checks are enforced at the application layer, **network traffic currently runs over plaintext HTTP** without TLS or per-IP rate limiting. Do not expose `proto serve` directly to untrusted public networks.
+
+## Roadmap
+
+See [Roadmap.md](Roadmap.md) for planned features and future milestones.
