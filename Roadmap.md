@@ -1,72 +1,56 @@
-ProtoVCS Roadmap – February 2026
-Vision
-A decentralized, cryptographically-secure, privacy-first version control system — Git reimagined for a world that doesn’t trust central servers or metadata leaks.
-Core Principles (unchanged)
+# ProtoVCS Roadmap
 
-Strong Ed25519 identities
-No single point of failure (eventual gossip / DHT target)
-Permissioned & verifiable everything
-Minimal metadata leakage (Tor/I2P compatibility later)
-Git-compatible object model where it makes sense
+This roadmap tracks completed milestones on `optimize/core-and-tests` and upcoming work toward a secure, fully decentralized VCS.
 
-Phase 0 – Foundation & Security
-Status: Mostly complete / hardening in progress
+## Completed
 
- Secure identity generation & persistence (identity.key)
- Handshake + join flow with nonce replay protection
- Signed push command (client signs filename|content_hash)
- Server-side push verification (signature + hash check)
- Node-level allow_remote_push permission flag
- Receiver enforces permissions (not sender)
- Unauthorized push rejection (403 / "not allowed")
- Authorized push success + file written to received/
- Tamper test green (test-push-tamper.ps1 — post-sign content change → rejected)
- Non-registered sender push rejection test (push without ever joining → 403)
- Per-sender allowlist (optional nice-to-have for Phase 0 polish)
+### Core Local VCS
+- [x] Initialize repositories with `.protovcs/` layout (`objects/`, `refs/heads/`, `HEAD`, `index`) without clobbering existing `HEAD`
+- [x] Content-addressed SHA-256 object storage (`Index`, `Tree`, `Commit`) with deterministic tree hashing
+- [x] Atomic object and state-file writes using collision-resistant temporary files and `sync_all()`
+- [x] Strict 64-character SHA-256 hex validation (`object_path`) and corruption checks on existing/stored blobs
+- [x] Preserve `.protovcs/index` after commit so `status` stays clean and reject no-op commits
+- [x] Directory-aware `add` with deletion staging, streaming SHA-256 hashing, and propagated traversal errors
+- [x] Path traversal, `.protovcs/` metadata, and symlink-escape protection across `add`, `restore`, and `checkout`
+- [x] `log` and `log --oneline` with cycle detection and safe prefix formatting
+- [x] `reset`, `restore`, `branch`, and `checkout` (including detached `HEAD`, dirty-tree guard, untracked-file collision protection, and file/directory transitions)
 
-Phase 1 – Core Git Parity
-Status: In progress / next 2–6 weeks focus
+### Networking & Security Basics
+- [x] Ed25519 node identities (`.protovcs/identity.key`) and `whoami`
+- [x] Axum HTTP server with `/handshake`, `/join`, `/vote`, `/shutdown`, `/permissions`, and `/push`
+- [x] Server registers local identity as `Host` when no host exists yet
+- [x] Expired handshake challenge pruning, active challenge cap (`10,000`), and replay rejection
+- [x] Strip client-declared role/permissions on `/join` and preserve existing node state on re-join
+- [x] Restrict `/permissions` and `/shutdown` to `Host` (or local node for permissions)
+- [x] Reject self-votes and unregistered candidates on `/vote`
+- [x] `16 MiB` request body limit, atomic push writes, and Windows reserved-filename sanitization
+- [x] Strict HTTP status checking in CLI clients and error propagation on corrupt `registry.json`
 
- Basic object model: blobs, trees, commits
-status command (staged / unstaged / untracked — comparing working ↔ index ↔ HEAD)
-commit command skeleton (tree from index, parent from HEAD, store commit, update ref)
- Full commit polish: proper error messages, empty commit guard, better output
-log command (simple linear history walk from HEAD)
-clone / fetch basics (pull objects + refs over HTTP from another node)
- Signed commits (optional extra signature over commit JSON for stronger authorship proof)
- Basic conflict detection on fetch (simple tree vs tree diff)
+### Testing & CI
+- [x] Replace Windows-only PowerShell scripts with cross-platform Rust unit and integration tests (`42` tests passing across `src/`, `tests/cli_workflow.rs`, and `tests/network_security.rs`)
+- [x] Complete `README.md` documentation
+- [ ] Add GitHub Actions CI workflow (`.github/workflows/ci.yml`) for `ubuntu-latest` and `windows-latest`
 
-Phase 2 – Decentralization & Replication
-Status: Design & early experiments
+## In Progress / Next Up
 
-Gossip protocol (periodic signed delta pushes of registry + new objects)
-Automatic object replication (push new commits/trees to 2–3 Gates or random peers)
-Multi-node merge resolution (last-write-wins initially, manual conflict UI later)
-Bootstrap / seed node discovery
-Remove permanent Host dependency after initial network formation
+### Security & Protocol Hardening
+- [ ] Return proper HTTP `4xx`/`5xx` status codes from `join`, `vote`, `shutdown`, and `permissions` handlers instead of `Result<String, String>`
+- [ ] Standardize handshake nonce signing representation across client and server
+- [ ] Add domain-separation prefixes (e.g., `PROTOVCS:JOIN:v1|`) to all signed protocol messages
+- [ ] Replace full-object `permissions` replacement with server-side partial patch updates
+- [ ] Add per-IP / per-key rate limiting on `/handshake` and other public endpoints
+- [ ] Release `RwLock` before writing `registry.json` to disk
+- [ ] Add TLS/HTTPS transport encryption so traffic is not sent in plaintext HTTP
+- [ ] Support `proto serve 0` printing its assigned ephemeral port for race-free test startup
 
-Phase 3 – Anonymity & Privacy Layer
-Status: Planning
+### VCS Feature Parity
+- [ ] Multi-parent merge commits and `proto merge <branch>`
+- [ ] Full `proto push` / `proto pull` syncing VCS objects and refs (not just standalone files)
+- [ ] Enforce `allow_read` and `allow_write` permissions server-side (or remove unused fields)
+- [ ] `proto diff` command for working-tree and staged comparisons
+- [ ] Garbage collection / pruning for unreachable objects
 
-Integrate Tor / Arti (onion services for node addresses)
-Replace clearnet IPs in registry with .onion addresses
-Optional blinded / anonymous push (hide sender pubkey from passive observers)
-Nostr-style relay support for metadata hiding
-
-Phase 4 – Polish & Usability
-Status: Future
-
-Proper branching & merge support
-Text-based conflict resolution helper
-Web-of-trust style key verification (optional)
-Better CLI UX (colored output, progress bars, interactive prompts)
-Documentation, example workflows, contribution guide
-Packaging (cargo install, standalone binaries)
-
-Nice-to-haves (whenever we feel playful)
-
-Per-sender permissions (allow_push only from specific pubkeys)
-Rate limiting / anti-DoS
-Wire compression (zstd)
-Simple Tauri GUI companion
-Git import/export bridge
+## Long-Term Vision
+- [ ] Gossip-based peer discovery and decentralized ref replication
+- [ ] Consensus-driven node promotion with meaningful `Gate` privileges
+- [ ] Optional anonymity / privacy transport layer
