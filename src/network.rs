@@ -1,13 +1,12 @@
 use anyhow::{Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Json, State},
+    extract::{DefaultBodyLimit, Json, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
     Router,
 };
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
-use hex;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -63,6 +62,106 @@ pub struct PushPayload {
     pub content_hex: String,
     pub sig_hex: String,
     pub content_hash: String,
+    pub nonce_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct VotePayload {
+    pub candidate: String,
+    pub voter: String,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ShutdownPayload {
+    pub requester: String,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PermissionsPayload {
+    pub requester: String,
+    pub permissions: Permissions,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Deserialize)]
+struct PermissionsQuery {
+    pub_key: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct HandlerError {
+    status: StatusCode,
+    message: String,
+}
+
+impl HandlerError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, message)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl std::fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl IntoResponse for HandlerError {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, self.message).into_response()
+    }
+}
+
+pub fn join_signing_bytes(nonce_hex: &str, pub_key: &str) -> Vec<u8> {
+    format!("PROTOVCS:JOIN:v1|{nonce_hex}|{pub_key}").into_bytes()
+}
+
+pub fn vote_signing_bytes(nonce_hex: &str, candidate: &str, voter: &str) -> Vec<u8> {
+    format!("PROTOVCS:VOTE:v1|{nonce_hex}|{candidate}|{voter}").into_bytes()
+}
+
+pub fn shutdown_signing_bytes(nonce_hex: &str, requester: &str) -> Vec<u8> {
+    format!("PROTOVCS:SHUTDOWN:v1|{nonce_hex}|{requester}").into_bytes()
+}
+
+pub fn permissions_signing_bytes(nonce_hex: &str, requester: &str, perms: &Permissions) -> Vec<u8> {
+    format!(
+        "PROTOVCS:PERMISSIONS:v1|{nonce_hex}|{requester}|{}|{}|{}",
+        perms.allow_read, perms.allow_write, perms.allow_remote_push
+    )
+    .into_bytes()
+}
+
+pub fn push_signing_bytes(nonce_hex: &str, filename: &str, content_hash: &str) -> Vec<u8> {
+    format!("PROTOVCS:PUSH:v1|{nonce_hex}|{filename}|{content_hash}").into_bytes()
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -158,11 +257,71 @@ fn write_registry(state: &AppState) -> RwLockWriteGuard<'_, NetworkRegistry> {
 
 // --- Identity Management ---
 
+fn restrict_private_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        if let (Some(path_str), Ok(user)) = (path.to_str(), std::env::var("USERNAME")) {
+            let grant = format!("{user}:(R,W)");
+            let _ = std::process::Command::new("icacls")
+                .args([path_str, "/inheritance:r", "/grant:r", &grant])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+fn write_identity_key(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("identity.key has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".identity.key.tmp-{}-{}",
+        std::process::id(),
+        seq
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        if path.exists() {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+
+    restrict_private_file(path)?;
+    Ok(())
+}
+
 pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
     let id_path = root.join(".protovcs/identity.key");
 
     if id_path.exists() {
-        let bytes = fs::read(id_path)?;
+        #[cfg(unix)]
+        restrict_private_file(&id_path)?;
+        let bytes = fs::read(&id_path)?;
         let array: [u8; 32] = bytes
             .try_into()
             .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
@@ -170,13 +329,12 @@ pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
     } else {
         let mut rng = StdRng::from_entropy();
         let signing_key = SigningKey::generate(&mut rng);
-
-        if let Some(parent) = id_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::write(id_path, signing_key.to_bytes())?;
-        Ok(signing_key)
+        write_identity_key(&id_path, &signing_key.to_bytes())?;
+        let bytes = fs::read(&id_path)?;
+        let array: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
+        Ok(SigningKey::from_bytes(&array))
     }
 }
 
@@ -203,53 +361,89 @@ async fn handshake_handler(State(state): State<Arc<AppState>>) -> impl IntoRespo
     (StatusCode::OK, format!("CHALLENGE:{}", nonce_hex))
 }
 
+fn peek_challenge(state: &AppState, nonce_hex: &str) -> Result<(), HandlerError> {
+    let registry = read_registry(state);
+    let now = now_secs();
+    match registry.challenges.get(nonce_hex) {
+        Some(expiry) if now > *expiry => {
+            Err(HandlerError::unauthorized("Handshake challenge expired"))
+        }
+        None => Err(HandlerError::unauthorized(
+            "Invalid or reused handshake challenge",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn consume_challenge(state: &AppState, nonce_hex: &str) -> Result<(), HandlerError> {
+    let mut registry = write_registry(state);
+    let now = now_secs();
+    let check = match registry.challenges.remove(nonce_hex) {
+        Some(expiry) if now > expiry => {
+            Err(HandlerError::unauthorized("Handshake challenge expired"))
+        }
+        None => Err(HandlerError::unauthorized(
+            "Invalid or reused handshake challenge",
+        )),
+        Some(_) => Ok(()),
+    };
+    registry.prune_expired_challenges(now);
+    check
+}
+
+fn verify_signed_nonce(
+    state: &AppState,
+    nonce_hex: &str,
+    pub_key: &str,
+    sig_hex: &str,
+    message: &[u8],
+) -> Result<(), HandlerError> {
+    peek_challenge(state, nonce_hex)?;
+    let verifying_key = decode_pubkey(pub_key).map_err(HandlerError::bad_request)?;
+    let signature = decode_signature(sig_hex).map_err(HandlerError::bad_request)?;
+    verifying_key
+        .verify(message, &signature)
+        .map_err(|_| HandlerError::unauthorized("Signature verification failed"))?;
+    consume_challenge(state, nonce_hex)
+}
+
 async fn join_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<JoinPayload>,
-) -> Result<String, String> {
-    // 1. Verify challenge first (needs write lock)
-    {
-        let mut registry = write_registry(&state);
-        let now = now_secs();
+) -> Result<String, HandlerError> {
+    // Verify the signature before consuming the nonce so a bad signature cannot burn a challenge.
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.info.pub_key,
+        &payload.sig_hex,
+        &join_signing_bytes(&payload.nonce_hex, &payload.info.pub_key),
+    )?;
 
-        let check: Result<(), String> = match registry.challenges.remove(&payload.nonce_hex) {
-            Some(expiry) if now > expiry => Err("Handshake challenge expired".into()),
-            None => Err("Invalid or reused handshake challenge".into()),
-            Some(_) => Ok(()),
-        };
-        registry.prune_expired_challenges(now);
-        check?;
-    }
-
-    // 2. Verify signature (no lock needed)
-    let verifying_key = decode_pubkey(&payload.info.pub_key)?;
-    let signature = decode_signature(&payload.sig_hex)?;
-
-    verifying_key
-        .verify(payload.nonce_hex.as_bytes(), &signature)
-        .map_err(|_| "Signature verification failed".to_string())?;
-
-    // 3. Update registry without trusting client-declared role/permissions or resetting existing nodes
+    // Update registry without trusting client-declared role/permissions or resetting existing nodes.
+    // Remote joiners are never promoted to Host.
     let mut registry = write_registry(&state);
     let msg = if let Some(existing) = registry.nodes.get_mut(&payload.info.pub_key) {
         existing.address = payload.info.address;
         "Already registered; address updated."
     } else {
         let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
-        let (role, accepted_msg) = if !host_exists {
-            (NodeRole::Host, "Accepted: You are the Host.")
-        } else {
-            (NodeRole::Member, "Accepted: Joined as Member.")
-        };
+        if !host_exists {
+            return Err(HandlerError::internal(
+                "No Host registered; start the server with proto serve",
+            ));
+        }
 
         let mut info = payload.info;
-        info.role = role;
+        info.role = NodeRole::Member;
         info.permissions = Permissions::default();
         registry.nodes.insert(info.pub_key.clone(), info);
-        accepted_msg
+        "Accepted: Joined as Member."
     };
 
-    registry.save(&state.root).map_err(|e| e.to_string())?;
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
     Ok(msg.into())
 }
 
@@ -257,41 +451,46 @@ async fn join_handler(
 
 async fn vote_handler(
     State(state): State<Arc<AppState>>,
-    Json((candidate, voter, sig_hex)): Json<(String, String, String)>,
-) -> Result<String, String> {
-    if candidate == voter {
-        return Err("Cannot vote for yourself".into());
+    Json(payload): Json<VotePayload>,
+) -> Result<String, HandlerError> {
+    if payload.candidate == payload.voter {
+        return Err(HandlerError::bad_request("Cannot vote for yourself"));
     }
 
     // 1. Check voter and candidate exist (read lock)
     {
         let registry = read_registry(&state);
 
-        if !registry.nodes.contains_key(&voter) {
-            return Err("Voter is not a member of the network".into());
+        if !registry.nodes.contains_key(&payload.voter) {
+            return Err(HandlerError::forbidden(
+                "Voter is not a member of the network",
+            ));
         }
-        if !registry.nodes.contains_key(&candidate) {
-            return Err("Candidate is not a member of the network".into());
+        if !registry.nodes.contains_key(&payload.candidate) {
+            return Err(HandlerError::forbidden(
+                "Candidate is not a member of the network",
+            ));
         }
     }
 
-    let voter_key = decode_pubkey(&voter)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    voter_key
-        .verify(candidate.as_bytes(), &signature)
-        .map_err(|_| "Invalid Vote Signature".to_string())?;
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.voter,
+        &payload.sig_hex,
+        &vote_signing_bytes(&payload.nonce_hex, &payload.candidate, &payload.voter),
+    )?;
 
     // 2. Record vote (write lock)
     let mut registry = write_registry(&state);
-    let votes = registry.votes.entry(candidate.clone()).or_default();
-    votes.insert(voter);
+    let votes = registry.votes.entry(payload.candidate.clone()).or_default();
+    votes.insert(payload.voter);
 
     let vote_count = votes.len();
     let mut promoted = false;
 
     if vote_count > 1 {
-        if let Some(node) = registry.nodes.get_mut(&candidate) {
+        if let Some(node) = registry.nodes.get_mut(&payload.candidate) {
             if node.role == NodeRole::Member {
                 node.role = NodeRole::Gate;
                 promoted = true;
@@ -299,7 +498,9 @@ async fn vote_handler(
         }
     }
 
-    registry.save(&state.root).map_err(|e| e.to_string())?;
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
     if promoted {
         Ok(format!(
             "Vote recorded. Node promoted to Gate ({} votes)",
@@ -314,25 +515,30 @@ async fn vote_handler(
 
 async fn shutdown_handler(
     State(state): State<Arc<AppState>>,
-    Json((requester, sig_hex)): Json<(String, String)>,
-) -> Result<String, String> {
+    Json(payload): Json<ShutdownPayload>,
+) -> Result<String, HandlerError> {
     // 1. Check role (read lock)
     {
         let registry = read_registry(&state);
-        let node = registry.nodes.get(&requester).ok_or("Requester not found")?;
+        let node = registry
+            .nodes
+            .get(&payload.requester)
+            .ok_or_else(|| HandlerError::not_found("Requester not found"))?;
 
         if node.role != NodeRole::Host {
-            return Err("Only the Host can shut down the server".into());
+            return Err(HandlerError::forbidden(
+                "Only the Host can shut down the server",
+            ));
         }
     }
 
-    // 2. Verify signature (no lock)
-    let req_key = decode_pubkey(&requester)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    req_key
-        .verify(b"SHUTDOWN", &signature)
-        .map_err(|_| "Invalid Shutdown Signature".to_string())?;
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.requester,
+        &payload.sig_hex,
+        &shutdown_signing_bytes(&payload.nonce_hex, &payload.requester),
+    )?;
 
     // 3. Send shutdown
     let _ = state.shutdown_tx.send(());
@@ -341,10 +547,25 @@ async fn shutdown_handler(
 
 // --- Permissions ---
 
+async fn get_permissions_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PermissionsQuery>,
+) -> Result<Json<Permissions>, HandlerError> {
+    let pub_key = query
+        .pub_key
+        .unwrap_or_else(|| hex::encode(state.identity.verifying_key().to_bytes()));
+    let registry = read_registry(&state);
+    let node = registry
+        .nodes
+        .get(&pub_key)
+        .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
+    Ok(Json(node.permissions.clone()))
+}
+
 async fn permissions_handler(
     State(state): State<Arc<AppState>>,
-    Json((requester, new_perms, sig_hex)): Json<(String, Permissions, String)>,
-) -> Result<String, String> {
+    Json(payload): Json<PermissionsPayload>,
+) -> Result<String, HandlerError> {
     let local_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
 
     // 1. Check authorization: only the Host or the local server identity may update permissions.
@@ -352,32 +573,35 @@ async fn permissions_handler(
         let registry = read_registry(&state);
         let node = registry
             .nodes
-            .get(&requester)
-            .ok_or_else(|| "Node not found in registry".to_string())?;
+            .get(&payload.requester)
+            .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
 
-        if node.role != NodeRole::Host && requester != local_pub_key {
-            return Err("Only the Host or local node can update permissions".into());
+        if node.role != NodeRole::Host && payload.requester != local_pub_key {
+            return Err(HandlerError::forbidden(
+                "Only the Host or local node can update permissions",
+            ));
         }
     }
 
-    // 2. Verify signature (no lock needed)
-    let req_key = decode_pubkey(&requester)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    let perm_bytes = serde_json::to_vec(&new_perms).map_err(|_| "Serialization Error")?;
-    req_key
-        .verify(&perm_bytes, &signature)
-        .map_err(|_| "Invalid Permission Signature".to_string())?;
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.requester,
+        &payload.sig_hex,
+        &permissions_signing_bytes(&payload.nonce_hex, &payload.requester, &payload.permissions),
+    )?;
 
     // 3. Update permissions (write lock)
     let mut registry = write_registry(&state);
     let node = registry
         .nodes
-        .get_mut(&requester)
-        .ok_or_else(|| "Node not found in registry".to_string())?;
+        .get_mut(&payload.requester)
+        .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
 
-    node.permissions = new_perms;
-    registry.save(&state.root).map_err(|e| e.to_string())?;
+    node.permissions = payload.permissions;
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
     Ok("Permissions updated.".into())
 }
 
@@ -411,6 +635,10 @@ async fn push_handler(
         }
     }
 
+    if let Err(err) = peek_challenge(&state, &payload.nonce_hex) {
+        return err.into_response();
+    }
+
     // 2. Verify signature (no lock)
     let verifying_key = match decode_pubkey(&payload.pub_key) {
         Ok(vk) => vk,
@@ -422,12 +650,18 @@ async fn push_handler(
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
     };
 
-    let mut to_verify = payload.filename.as_bytes().to_vec();
-    to_verify.extend_from_slice(b"|");
-    to_verify.extend_from_slice(payload.content_hash.as_bytes());
-
-    if verifying_key.verify(&to_verify, &signature).is_err() {
+    if verifying_key
+        .verify(
+            &push_signing_bytes(&payload.nonce_hex, &payload.filename, &payload.content_hash),
+            &signature,
+        )
+        .is_err()
+    {
         return error_response(StatusCode::UNAUTHORIZED, "Invalid signature");
+    }
+
+    if let Err(err) = consume_challenge(&state, &payload.nonce_hex) {
+        return err.into_response();
     }
 
     // 3. Verify content and save (no lock)
@@ -449,7 +683,20 @@ async fn push_handler(
         );
     }
 
-    let recv_dir = state.root.join("received");
+    if payload.pub_key.len() != 64 || !payload.pub_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid sender public key");
+    }
+
+    let safe_name = sanitize_filename(&payload.filename);
+    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid filename");
+    }
+
+    // Isolate each sender so sanitized names cannot overwrite another peer's files.
+    let recv_dir = state
+        .root
+        .join("received")
+        .join(payload.pub_key.to_ascii_lowercase());
     if let Err(e) = fs::create_dir_all(&recv_dir) {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -457,7 +704,6 @@ async fn push_handler(
         );
     }
 
-    let safe_name = sanitize_filename(&payload.filename);
     let target = recv_dir.join(&safe_name);
 
     if let Err(e) = write_file_atomic(&target, &content) {
@@ -566,13 +812,13 @@ fn sanitize_filename(filename: &str) -> String {
 
 // --- Server startup ---
 
-pub async fn run_server(root: PathBuf, port: u16) -> Result<()> {
+pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
     let mut registry = NetworkRegistry::load(&root)?;
     let id = get_or_create_identity(&root)?;
     let pub_key = hex::encode(id.verifying_key().to_bytes());
 
+    let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
     if !registry.nodes.contains_key(&pub_key) {
-        let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
         let my_info = NodeInfo {
             pub_key: pub_key.clone(),
             role: if host_exists {
@@ -580,10 +826,16 @@ pub async fn run_server(root: PathBuf, port: u16) -> Result<()> {
             } else {
                 NodeRole::Host
             },
-            address: format!("127.0.0.1:{}", port),
+            address: format!("{}:{}", bind, port),
             permissions: Permissions::default(),
         };
-        registry.nodes.insert(pub_key, my_info);
+        registry.nodes.insert(pub_key.clone(), my_info);
+        registry.save(&root)?;
+    } else if !host_exists {
+        if let Some(local) = registry.nodes.get_mut(&pub_key) {
+            local.role = NodeRole::Host;
+            local.address = format!("{}:{}", bind, port);
+        }
         registry.save(&root)?;
     }
 
@@ -601,12 +853,15 @@ pub async fn run_server(root: PathBuf, port: u16) -> Result<()> {
         .route("/join", post(join_handler))
         .route("/vote", post(vote_handler))
         .route("/shutdown", post(shutdown_handler))
-        .route("/permissions", post(permissions_handler))
+        .route(
+            "/permissions",
+            get(get_permissions_handler).post(permissions_handler),
+        )
         .route("/push", post(push_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(shared_state);
 
-    let addr = format!("0.0.0.0:{}", port);
+    let addr = format!("{}:{}", bind, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("ProtoVCS Node online at {}", addr);
 
@@ -692,12 +947,26 @@ mod tests {
             allow_write: true,
             allow_remote_push: true,
         };
-        let sig_hex = hex::encode(member_key.sign(&serde_json::to_vec(&perms).unwrap()).to_bytes());
+        let nonce = "dd".repeat(32);
+        let sig_hex = hex::encode(
+            member_key
+                .sign(&permissions_signing_bytes(&nonce, &member_pub, &perms))
+                .to_bytes(),
+        );
         let state = make_test_state(dir.clone(), host_key, reg);
 
-        let res = permissions_handler(State(state), Json((member_pub, perms, sig_hex))).await;
+        let res = permissions_handler(
+            State(state),
+            Json(PermissionsPayload {
+                requester: member_pub,
+                permissions: perms,
+                nonce_hex: nonce,
+                sig_hex,
+            }),
+        )
+        .await;
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Only the Host"));
+        assert!(res.unwrap_err().to_string().contains("Only the Host"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -721,18 +990,41 @@ mod tests {
 
         let state = make_test_state(dir.clone(), local_key, reg);
 
-        let self_sig = hex::encode(voter_key.sign(voter_pub.as_bytes()).to_bytes());
+        let nonce = "ee".repeat(32);
+        let self_sig = hex::encode(
+            voter_key
+                .sign(&vote_signing_bytes(&nonce, &voter_pub, &voter_pub))
+                .to_bytes(),
+        );
         let self_res = vote_handler(
             State(Arc::clone(&state)),
-            Json((voter_pub.clone(), voter_pub.clone(), self_sig)),
+            Json(VotePayload {
+                candidate: voter_pub.clone(),
+                voter: voter_pub.clone(),
+                nonce_hex: nonce.clone(),
+                sig_hex: self_sig,
+            }),
         )
         .await;
-        assert!(self_res.unwrap_err().contains("yourself"));
+        assert!(self_res.unwrap_err().to_string().contains("yourself"));
 
         let unknown = "f".repeat(64);
-        let unk_sig = hex::encode(voter_key.sign(unknown.as_bytes()).to_bytes());
-        let unk_res = vote_handler(State(state), Json((unknown, voter_pub, unk_sig))).await;
-        assert!(unk_res.unwrap_err().contains("not a member"));
+        let unk_sig = hex::encode(
+            voter_key
+                .sign(&vote_signing_bytes(&nonce, &unknown, &voter_pub))
+                .to_bytes(),
+        );
+        let unk_res = vote_handler(
+            State(state),
+            Json(VotePayload {
+                candidate: unknown,
+                voter: voter_pub,
+                nonce_hex: nonce,
+                sig_hex: unk_sig,
+            }),
+        )
+        .await;
+        assert!(unk_res.unwrap_err().to_string().contains("not a member"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -773,7 +1065,11 @@ mod tests {
         let state = make_test_state(dir.clone(), host_key, reg);
 
         // Expired challenge reports expired (not "invalid or reused")
-        let exp_sig = hex::encode(client_key.sign(nonce_exp.as_bytes()).to_bytes());
+        let exp_sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce_exp, &client_pub))
+                .to_bytes(),
+        );
         let exp_res = join_handler(
             State(Arc::clone(&state)),
             Json(JoinPayload {
@@ -792,10 +1088,14 @@ mod tests {
             }),
         )
         .await;
-        assert!(exp_res.unwrap_err().contains("expired"));
+        assert!(exp_res.unwrap_err().to_string().contains("expired"));
 
         // First join strips claimed Host role & permissions
-        let sig1 = hex::encode(client_key.sign(nonce1.as_bytes()).to_bytes());
+        let sig1 = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce1, &client_pub))
+                .to_bytes(),
+        );
         let res1 = join_handler(
             State(Arc::clone(&state)),
             Json(JoinPayload {
@@ -825,7 +1125,11 @@ mod tests {
         }
 
         // Re-join updates address only without resetting permissions
-        let sig2 = hex::encode(client_key.sign(nonce2.as_bytes()).to_bytes());
+        let sig2 = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce2, &client_pub))
+                .to_bytes(),
+        );
         let res2 = join_handler(
             State(Arc::clone(&state)),
             Json(JoinPayload {
@@ -846,6 +1150,110 @@ mod tests {
         assert_eq!(n.address, "127.0.0.1:6666");
         assert!(n.permissions.allow_remote_push);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_bad_signature_does_not_consume_nonce() {
+        let dir = make_temp_dir("join-bad-sig");
+        let host_key = SigningKey::from_bytes(&[1u8; 32]);
+        let host_pub = hex::encode(host_key.verifying_key().to_bytes());
+        let client_key = SigningKey::from_bytes(&[3u8; 32]);
+        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
+        let attacker = SigningKey::from_bytes(&[4u8; 32]);
+
+        let mut reg = NetworkRegistry::default();
+        reg.nodes.insert(
+            host_pub.clone(),
+            NodeInfo {
+                pub_key: host_pub,
+                role: NodeRole::Host,
+                address: "127.0.0.1:3333".into(),
+                permissions: Permissions::default(),
+            },
+        );
+        let nonce = "ab".repeat(32);
+        reg.challenges.insert(nonce.clone(), now_secs() + 60);
+        let state = make_test_state(dir.clone(), host_key, reg);
+
+        let bad_sig = hex::encode(
+            attacker
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let bad_res = join_handler(
+            State(Arc::clone(&state)),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub.clone(),
+                    role: NodeRole::Member,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: bad_sig,
+                nonce_hex: nonce.clone(),
+            }),
+        )
+        .await;
+        assert!(bad_res
+            .unwrap_err()
+            .to_string()
+            .contains("Signature verification failed"));
+
+        let good_sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let good_res = join_handler(
+            State(state),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub,
+                    role: NodeRole::Member,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: good_sig,
+                nonce_hex: nonce,
+            }),
+        )
+        .await;
+        assert!(good_res.unwrap().contains("Member"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_without_host_is_rejected() {
+        let dir = make_temp_dir("join-no-host");
+        let local_key = SigningKey::from_bytes(&[1u8; 32]);
+        let client_key = SigningKey::from_bytes(&[3u8; 32]);
+        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
+        let nonce = "cd".repeat(32);
+        let mut reg = NetworkRegistry::default();
+        reg.challenges.insert(nonce.clone(), now_secs() + 60);
+        let state = make_test_state(dir.clone(), local_key, reg);
+
+        let sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let res = join_handler(
+            State(state),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub,
+                    role: NodeRole::Host,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: sig,
+                nonce_hex: nonce,
+            }),
+        )
+        .await;
+        assert!(res.unwrap_err().to_string().contains("No Host registered"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,7 +16,10 @@ use ed25519_dalek::Signer;
 use chrono::Utc;
 use walkdir::WalkDir;
 
-use objects::{object_path, resolve_head, Commit, Index, Tree};
+use objects::{
+    object_path, read_verified_commit, read_verified_tree, resolve_head, validate_branch_name,
+    Commit, Index, Tree,
+};
 use status::get_status;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +64,10 @@ enum Commands {
     },
     Serve {
         #[arg(default_value = "3333")]
-        port: u16
+        port: u16,
+        /// Address to bind. Defaults to localhost so the node is not exposed on all interfaces.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
     },
     Join { address: String },
     Vote {
@@ -279,15 +285,33 @@ fn store_blob(root: &Path, src: &Path) -> Result<String> {
     Ok(hash)
 }
 
-fn check_http_response(resp: reqwest::Response, label: &str) -> impl std::future::Future<Output = Result<String>> {
-    async move {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            anyhow::bail!("{} failed (HTTP {}): {}", label, status, body);
-        }
-        Ok(body)
+async fn check_http_response(resp: reqwest::Response, label: &str) -> Result<String> {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("{} failed (HTTP {}): {}", label, status, body);
     }
+    Ok(body)
+}
+
+async fn fetch_challenge(client: &reqwest::Client, address: &str) -> Result<String> {
+    let challenge_resp = check_http_response(
+        client.get(format!("{}/handshake", address)).send().await?,
+        "Handshake",
+    )
+    .await?;
+
+    if !challenge_resp.starts_with("CHALLENGE:") {
+        anyhow::bail!("Invalid handshake response from host");
+    }
+
+    let nonce_hex = challenge_resp["CHALLENGE:".len()..].trim().to_string();
+    let nonce_bytes = hex::decode(&nonce_hex)
+        .map_err(|_| anyhow::anyhow!("Invalid nonce hex from host"))?;
+    if nonce_bytes.len() != 32 {
+        anyhow::bail!("Handshake nonce must be 32 bytes");
+    }
+    Ok(nonce_hex)
 }
 
 fn cmd_commit(message: String) -> Result<()> {
@@ -314,9 +338,8 @@ fn cmd_commit(message: String) -> Result<()> {
     tree.store(&root)?;
     println!("Created tree {}", tree_hash);
 
-    // Get identity
+    // Get identity and sign the commit payload
     let id = network::get_or_create_identity(&root)?;
-    let author = hex::encode(id.verifying_key().to_bytes());
     let timestamp = Utc::now().timestamp() as u64;
 
     // Resolve current HEAD (parent commit + active branch, if any)
@@ -324,13 +347,7 @@ fn cmd_commit(message: String) -> Result<()> {
     let parents: Vec<String> = parent_opt.into_iter().collect();
 
     // Create and store commit
-    let commit = Commit {
-        tree: tree_hash,
-        parents,
-        author,
-        timestamp,
-        message: message.clone(),
-    };
+    let commit = Commit::create_signed(tree_hash, parents, &id, timestamp, message.clone())?;
 
     let commit_hash = commit.store(&root)?;
     println!("Created commit {}", commit_hash);
@@ -533,18 +550,8 @@ fn cmd_add(paths: Vec<PathBuf>) -> Result<()> {
 }
 
 fn load_tree_entries(root: &Path, commit_hash: &str) -> Result<HashMap<String, String>> {
-    let commit_path = object_path(root, commit_hash)?;
-    if !commit_path.exists() {
-        anyhow::bail!("Missing commit object: {}", commit_hash);
-    }
-    let commit: Commit = serde_json::from_reader(fs::File::open(&commit_path)?)
-        .with_context(|| format!("Corrupt commit object: {}", commit_hash))?;
-    let tree_path = object_path(root, &commit.tree)?;
-    if !tree_path.exists() {
-        anyhow::bail!("Missing tree object: {}", commit.tree);
-    }
-    let tree: Tree = serde_json::from_reader(fs::File::open(&tree_path)?)
-        .with_context(|| format!("Corrupt tree object: {}", commit.tree))?;
+    let commit = read_verified_commit(root, commit_hash)?;
+    let tree = read_verified_tree(root, &commit.tree)?;
 
     for (rel_path, blob_hash) in &tree.entries {
         validate_rel_path(rel_path)?;
@@ -558,20 +565,6 @@ fn load_head_tree(root: &Path) -> Result<HashMap<String, String>> {
         return Ok(HashMap::new());
     };
     load_tree_entries(root, &commit_hash)
-}
-
-fn validate_branch_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.contains("..")
-        || name.contains('/')
-        || name.contains('\\')
-        || name.starts_with('.')
-        || name.starts_with('-')
-        || name.chars().any(|c| c.is_whitespace())
-    {
-        anyhow::bail!("Invalid branch name: '{}'", name);
-    }
-    Ok(())
 }
 
 fn prune_empty_parents(root: &Path, start: &Path) {
@@ -768,20 +761,40 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
         prepared_writes.push((dest, bytes));
     }
 
-    // 5. Snapshot backups for rollback in case any filesystem operation fails.
-    let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for old_path in &old_paths {
-        if old_path.is_file() {
-            backups.push((old_path.clone(), Some(fs::read(old_path)?)));
+    // 5. Snapshot files, directories, index, and HEAD so a failed checkout can be rolled back.
+    enum PathBackup {
+        File(PathBuf, Vec<u8>),
+        Missing(PathBuf),
+        Directory(PathBuf),
+    }
+
+    let mut backups: Vec<PathBackup> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut snapshot_path = |path: &Path| -> Result<()> {
+        if !seen.insert(path.to_path_buf()) {
+            return Ok(());
         }
+        if path.is_file() {
+            backups.push(PathBackup::File(path.to_path_buf(), fs::read(path)?));
+        } else if path.is_dir() {
+            backups.push(PathBackup::Directory(path.to_path_buf()));
+        } else {
+            backups.push(PathBackup::Missing(path.to_path_buf()));
+        }
+        Ok(())
+    };
+
+    for old_path in &old_paths {
+        snapshot_path(old_path)?;
     }
     for (dest, _) in &prepared_writes {
-        if dest.is_file() {
-            backups.push((dest.clone(), Some(fs::read(dest)?)));
-        } else if !dest.exists() {
-            backups.push((dest.clone(), None));
-        }
+        snapshot_path(dest)?;
     }
+
+    let head_path = canonical_root.join(".protovcs/HEAD");
+    let index_path = canonical_root.join(".protovcs/index");
+    let old_head = fs::read(&head_path).ok();
+    let old_index = fs::read(&index_path).ok();
 
     let apply_res = (|| -> Result<()> {
         // Delete files tracked in old HEAD but absent in target first (handles dir -> file transitions).
@@ -805,21 +818,43 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
             entries: target_tree,
         };
         save_index(&canonical_root, &new_index)?;
-        write_file_atomic(&canonical_root.join(".protovcs/HEAD"), new_head.as_bytes())?;
+        write_file_atomic(&head_path, new_head.as_bytes())?;
         Ok(())
     })();
 
     if let Err(err) = apply_res {
-        // Best-effort rollback.
-        for (path, prev) in backups.into_iter().rev() {
-            match prev {
-                Some(bytes) => {
+        for backup in backups.into_iter().rev() {
+            match backup {
+                PathBackup::File(path, bytes) => {
+                    if path.is_dir() {
+                        let _ = fs::remove_dir(&path);
+                    }
                     let _ = write_file_atomic(&path, &bytes);
                 }
-                None => {
-                    let _ = fs::remove_file(&path);
+                PathBackup::Missing(path) => {
+                    if path.is_file() {
+                        let _ = fs::remove_file(&path);
+                    }
+                    prune_empty_parents(&canonical_root, &path);
+                }
+                PathBackup::Directory(path) => {
+                    if path.is_file() {
+                        let _ = fs::remove_file(&path);
+                    }
+                    let _ = fs::create_dir_all(&path);
                 }
             }
+        }
+        match old_index {
+            Some(bytes) => {
+                let _ = write_file_atomic(&index_path, &bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&index_path);
+            }
+        }
+        if let Some(bytes) = old_head {
+            let _ = write_file_atomic(&head_path, &bytes);
         }
         return Err(err);
     }
@@ -930,34 +965,21 @@ async fn main() -> Result<()> {
 
             Ok(())
         }
-        Commands::Serve { port } => {
+        Commands::Serve { port, bind } => {
             let root = find_repo_root()?;
-            network::run_server(root, port).await
+            network::run_server(root, &bind, port).await
         }
         Commands::Join { address } => {
             let root = find_repo_root()?;
             let id = network::get_or_create_identity(&root)?;
             let client = reqwest::Client::new();
 
-            let challenge_resp = check_http_response(
-                client.get(format!("{}/handshake", address)).send().await?,
-                "Handshake",
-            )
-            .await?;
-
-            if !challenge_resp.starts_with("CHALLENGE:") {
-                anyhow::bail!("Invalid handshake response from host");
-            }
-
-            let nonce_hex = &challenge_resp["CHALLENGE:".len()..];
-            let _nonce_bytes = hex::decode(nonce_hex)
-                .map_err(|_| anyhow::anyhow!("Invalid nonce hex from host"))?;
-
-            // Wire format kept compatible with current network.rs (signs nonce_hex bytes).
-            let signature = id.sign(nonce_hex.as_bytes());
+            let nonce_hex = fetch_challenge(&client, &address).await?;
+            let pub_key = hex::encode(id.verifying_key().to_bytes());
+            let signature = id.sign(&network::join_signing_bytes(&nonce_hex, &pub_key));
 
             let my_info = network::NodeInfo {
-                pub_key: hex::encode(id.verifying_key().to_bytes()),
+                pub_key,
                 role: network::NodeRole::Member,
                 address: "127.0.0.1".into(),
                 permissions: network::Permissions::default(),
@@ -966,7 +988,7 @@ async fn main() -> Result<()> {
             let payload = network::JoinPayload {
                 info: my_info,
                 sig_hex: hex::encode(signature.to_bytes()),
-                nonce_hex: nonce_hex.to_string(),
+                nonce_hex,
             };
 
             let response_text = check_http_response(
@@ -985,13 +1007,23 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             let id = network::get_or_create_identity(&root)?;
             let client = reqwest::Client::new();
-            let signature = id.sign(pub_key.as_bytes());
+            let nonce_hex = fetch_challenge(&client, &address).await?;
             let voter_pub_key = hex::encode(id.verifying_key().to_bytes());
+            let signature = id.sign(&network::vote_signing_bytes(
+                &nonce_hex,
+                &pub_key,
+                &voter_pub_key,
+            ));
 
             let body = check_http_response(
                 client
                     .post(format!("{}/vote", address))
-                    .json(&(pub_key, voter_pub_key, hex::encode(signature.to_bytes())))
+                    .json(&network::VotePayload {
+                        candidate: pub_key,
+                        voter: voter_pub_key,
+                        nonce_hex,
+                        sig_hex: hex::encode(signature.to_bytes()),
+                    })
                     .send()
                     .await?,
                 "Vote",
@@ -1004,15 +1036,21 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             let id = network::get_or_create_identity(&root)?;
             let client = reqwest::Client::new();
-
-            const SHUTDOWN_MSG: &[u8] = b"SHUTDOWN";
-            let signature = id.sign(SHUTDOWN_MSG);
+            let nonce_hex = fetch_challenge(&client, &address).await?;
             let requester_pub_key = hex::encode(id.verifying_key().to_bytes());
+            let signature = id.sign(&network::shutdown_signing_bytes(
+                &nonce_hex,
+                &requester_pub_key,
+            ));
 
             let body = check_http_response(
                 client
                     .post(format!("{}/shutdown", address))
-                    .json(&(requester_pub_key, hex::encode(signature.to_bytes())))
+                    .json(&network::ShutdownPayload {
+                        requester: requester_pub_key,
+                        nonce_hex,
+                        sig_hex: hex::encode(signature.to_bytes()),
+                    })
                     .send()
                     .await?,
                 "Shutdown",
@@ -1038,11 +1076,22 @@ async fn main() -> Result<()> {
             let requester_pub_key = hex::encode(id.verifying_key().to_bytes());
             let client = reqwest::Client::new();
 
-            // Preserve existing local permissions for any flag not explicitly provided.
-            let mut perms = network::NetworkRegistry::load(&root)
-                .ok()
-                .and_then(|reg| reg.nodes.get(&requester_pub_key).map(|n| n.permissions.clone()))
-                .unwrap_or_default();
+            // Preserve the server's current permissions for any flag not explicitly provided.
+            let mut perms = check_http_response(
+                client
+                    .get(format!(
+                        "{}/permissions?pub_key={}",
+                        address, requester_pub_key
+                    ))
+                    .send()
+                    .await?,
+                "Permissions query",
+            )
+            .await
+            .and_then(|body| {
+                serde_json::from_str::<network::Permissions>(&body)
+                    .context("Invalid permissions response from host")
+            })?;
 
             if let Some(v) = allow_push {
                 perms.allow_remote_push = v;
@@ -1054,13 +1103,22 @@ async fn main() -> Result<()> {
                 perms.allow_write = v;
             }
 
-            let perm_bytes = serde_json::to_vec(&perms)?;
-            let signature = id.sign(&perm_bytes);
+            let nonce_hex = fetch_challenge(&client, &address).await?;
+            let signature = id.sign(&network::permissions_signing_bytes(
+                &nonce_hex,
+                &requester_pub_key,
+                &perms,
+            ));
 
             let body = check_http_response(
                 client
                     .post(format!("{}/permissions", address))
-                    .json(&(requester_pub_key, perms, hex::encode(signature.to_bytes())))
+                    .json(&network::PermissionsPayload {
+                        requester: requester_pub_key,
+                        permissions: perms,
+                        nonce_hex,
+                        sig_hex: hex::encode(signature.to_bytes()),
+                    })
                     .send()
                     .await?,
                 "Permissions",
@@ -1091,11 +1149,13 @@ async fn main() -> Result<()> {
                 .to_string_lossy()
                 .to_string();
 
-            let mut to_sign = filename.as_bytes().to_vec();
-            to_sign.extend_from_slice(b"|");
-            to_sign.extend_from_slice(content_hash.as_bytes());
-
-            let signature = id.sign(&to_sign);
+            let client = reqwest::Client::new();
+            let nonce_hex = fetch_challenge(&client, &address).await?;
+            let signature = id.sign(&network::push_signing_bytes(
+                &nonce_hex,
+                &filename,
+                &content_hash,
+            ));
             let sig_hex = hex::encode(signature.to_bytes());
 
             let content_to_send = if tamper {
@@ -1110,9 +1170,9 @@ async fn main() -> Result<()> {
                 content_hex: hex::encode(&content_to_send),
                 sig_hex,
                 content_hash,
+                nonce_hex,
             };
 
-            let client = reqwest::Client::new();
             let _ = check_http_response(
                 client
                     .post(format!("{}/push", address))
@@ -1158,13 +1218,15 @@ mod tests {
         let tree = Tree::from_index(index);
         let tree_hash = tree.store(root).unwrap();
         let (parent, branch) = resolve_head(root).unwrap();
-        let commit = Commit {
-            tree: tree_hash,
-            parents: parent.into_iter().collect(),
-            author: "tester".to_string(),
-            timestamp: 100,
-            message: message.to_string(),
-        };
+        let id = network::get_or_create_identity(root).unwrap();
+        let commit = Commit::create_signed(
+            tree_hash,
+            parent.into_iter().collect(),
+            &id,
+            100,
+            message.to_string(),
+        )
+        .unwrap();
         let commit_hash = commit.store(root).unwrap();
         let b = branch.unwrap_or_else(|| "main".to_string());
         write_file_atomic(
@@ -1219,13 +1281,15 @@ mod tests {
         save_index(&root, &idx).unwrap();
         let tree_hash = Tree::from_index(idx).store(&root).unwrap();
         let (parent, _) = resolve_head(&root).unwrap();
-        let c2 = Commit {
-            tree: tree_hash,
-            parents: parent.into_iter().collect(),
-            author: "tester".into(),
-            timestamp: 101,
-            message: "dir".into(),
-        }
+        let id = network::get_or_create_identity(&root).unwrap();
+        let c2 = Commit::create_signed(
+            tree_hash,
+            parent.into_iter().collect(),
+            &id,
+            101,
+            "dir".into(),
+        )
+        .unwrap()
         .store(&root)
         .unwrap();
         write_file_atomic(&root.join(".protovcs/refs/heads/with-dir"), c2.as_bytes()).unwrap();
