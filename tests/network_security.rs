@@ -1,851 +1,530 @@
-use anyhow::{Context, Result};
-use axum::{
-    extract::{DefaultBodyLimit, Json, State},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post},
-    Router,
-};
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
-use hex;
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
-use serde::{Deserialize, Serialize};
+use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant};
 
-const CHALLENGE_EXPIRY_SECS: u64 = 60;
-const MAX_ACTIVE_CHALLENGES: usize = 10_000;
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const BIN: &str = env!("CARGO_BIN_EXE_ProtoVCS");
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct Permissions {
-    pub allow_read: bool,
-    pub allow_write: bool,
-    pub allow_remote_push: bool,
+/// Minimal RAII temporary directory that cleans up even on panic.
+struct TempNode {
+    path: PathBuf,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub enum NodeRole {
-    Host,
-    Gate,
-    Member,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct NodeInfo {
-    pub pub_key: String,
-    pub role: NodeRole,
-    pub address: String,
-    #[serde(default)]
-    pub permissions: Permissions,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct JoinPayload {
-    pub info: NodeInfo,
-    pub sig_hex: String,
-    pub nonce_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct PushPayload {
-    pub pub_key: String,
-    pub filename: String,
-    pub content_hex: String,
-    pub sig_hex: String,
-    pub content_hash: String,
-}
-
-#[derive(Serialize, Deserialize, Default, Clone)]
-pub struct NetworkRegistry {
-    pub nodes: HashMap<String, NodeInfo>,
-    pub votes: HashMap<String, HashSet<String>>,
-    #[serde(skip)]
-    pub challenges: HashMap<String, u64>,
-}
-
-impl NetworkRegistry {
-    pub fn load(root: &Path) -> Result<Self> {
-        let path = root.join(".protovcs/registry.json");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let file = fs::File::open(&path)
-            .with_context(|| format!("Failed to open registry at {:?}", path))?;
-        serde_json::from_reader(file)
-            .with_context(|| format!("Corrupt registry JSON at {:?}", path))
-    }
-
-    pub fn save(&self, root: &Path) -> Result<()> {
-        let path = root.join(".protovcs/registry.json");
-        let dir = path
-            .parent()
-            .expect("registry path always has a parent directory");
-        fs::create_dir_all(dir)?;
-
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(
-            ".registry.json.tmp-{}-{}",
-            std::process::id(),
-            seq
-        ));
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
-        Ok(())
-    }
-
-    /// Remove expired handshake challenges so memory stays bounded.
-    pub fn prune_expired_challenges(&mut self, now: u64) {
-        self.challenges.retain(|_, &mut expiry| expiry > now);
-    }
-}
-
-pub struct AppState {
-    pub root: PathBuf,
-    pub registry: RwLock<NetworkRegistry>,
-    pub shutdown_tx: tokio::sync::broadcast::Sender<()>,
-    pub identity: SigningKey,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn read_registry(state: &AppState) -> RwLockReadGuard<'_, NetworkRegistry> {
-    state
-        .registry
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn write_registry(state: &AppState) -> RwLockWriteGuard<'_, NetworkRegistry> {
-    state
-        .registry
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-// --- Identity Management ---
-
-pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
-    let id_path = root.join(".protovcs/identity.key");
-
-    if id_path.exists() {
-        let bytes = fs::read(id_path)?;
-        let array: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
-        Ok(SigningKey::from_bytes(&array))
-    } else {
-        let mut rng = StdRng::from_entropy();
-        let signing_key = SigningKey::generate(&mut rng);
-
-        if let Some(parent) = id_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        fs::write(id_path, signing_key.to_bytes())?;
-        Ok(signing_key)
-    }
-}
-
-// --- Handshake ---
-
-async fn handshake_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let now = now_secs();
-    let mut nonce = [0u8; 32];
-    rand::thread_rng().fill(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
-    let expiry = now + CHALLENGE_EXPIRY_SECS;
-
-    let mut registry = write_registry(&state);
-    registry.prune_expired_challenges(now);
-
-    if registry.challenges.len() >= MAX_ACTIVE_CHALLENGES {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many pending handshake challenges".to_string(),
-        );
-    }
-
-    registry.challenges.insert(nonce_hex.clone(), expiry);
-    (StatusCode::OK, format!("CHALLENGE:{}", nonce_hex))
-}
-
-async fn join_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<JoinPayload>,
-) -> Result<String, String> {
-    // 1. Verify challenge first (needs write lock)
-    {
-        let mut registry = write_registry(&state);
-        let now = now_secs();
-
-        let check: Result<(), String> = match registry.challenges.remove(&payload.nonce_hex) {
-            Some(expiry) if now > expiry => Err("Handshake challenge expired".into()),
-            None => Err("Invalid or reused handshake challenge".into()),
-            Some(_) => Ok(()),
-        };
-        registry.prune_expired_challenges(now);
-        check?;
-    }
-
-    // 2. Verify signature (no lock needed)
-    let verifying_key = decode_pubkey(&payload.info.pub_key)?;
-    let signature = decode_signature(&payload.sig_hex)?;
-
-    verifying_key
-        .verify(payload.nonce_hex.as_bytes(), &signature)
-        .map_err(|_| "Signature verification failed".to_string())?;
-
-    // 3. Update registry without trusting client-declared role/permissions or resetting existing nodes
-    let mut registry = write_registry(&state);
-    let msg = if let Some(existing) = registry.nodes.get_mut(&payload.info.pub_key) {
-        existing.address = payload.info.address;
-        "Already registered; address updated."
-    } else {
-        let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
-        let (role, accepted_msg) = if !host_exists {
-            (NodeRole::Host, "Accepted: You are the Host.")
-        } else {
-            (NodeRole::Member, "Accepted: Joined as Member.")
-        };
-
-        let mut info = payload.info;
-        info.role = role;
-        info.permissions = Permissions::default();
-        registry.nodes.insert(info.pub_key.clone(), info);
-        accepted_msg
-    };
-
-    registry.save(&state.root).map_err(|e| e.to_string())?;
-    Ok(msg.into())
-}
-
-// --- Vote ---
-
-async fn vote_handler(
-    State(state): State<Arc<AppState>>,
-    Json((candidate, voter, sig_hex)): Json<(String, String, String)>,
-) -> Result<String, String> {
-    if candidate == voter {
-        return Err("Cannot vote for yourself".into());
-    }
-
-    // 1. Check voter and candidate exist (read lock)
-    {
-        let registry = read_registry(&state);
-
-        if !registry.nodes.contains_key(&voter) {
-            return Err("Voter is not a member of the network".into());
-        }
-        if !registry.nodes.contains_key(&candidate) {
-            return Err("Candidate is not a member of the network".into());
-        }
-    }
-
-    let voter_key = decode_pubkey(&voter)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    voter_key
-        .verify(candidate.as_bytes(), &signature)
-        .map_err(|_| "Invalid Vote Signature".to_string())?;
-
-    // 2. Record vote (write lock)
-    let mut registry = write_registry(&state);
-    let votes = registry.votes.entry(candidate.clone()).or_default();
-    votes.insert(voter);
-
-    let vote_count = votes.len();
-    let mut promoted = false;
-
-    if vote_count > 1 {
-        if let Some(node) = registry.nodes.get_mut(&candidate) {
-            if node.role == NodeRole::Member {
-                node.role = NodeRole::Gate;
-                promoted = true;
-            }
-        }
-    }
-
-    registry.save(&state.root).map_err(|e| e.to_string())?;
-    if promoted {
-        Ok(format!(
-            "Vote recorded. Node promoted to Gate ({} votes)",
-            vote_count
-        ))
-    } else {
-        Ok(format!("Vote recorded. Total votes: {}", vote_count))
-    }
-}
-
-// --- Shutdown ---
-
-async fn shutdown_handler(
-    State(state): State<Arc<AppState>>,
-    Json((requester, sig_hex)): Json<(String, String)>,
-) -> Result<String, String> {
-    // 1. Check role (read lock)
-    {
-        let registry = read_registry(&state);
-        let node = registry.nodes.get(&requester).ok_or("Requester not found")?;
-
-        if node.role != NodeRole::Host {
-            return Err("Only the Host can shut down the server".into());
-        }
-    }
-
-    // 2. Verify signature (no lock)
-    let req_key = decode_pubkey(&requester)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    req_key
-        .verify(b"SHUTDOWN", &signature)
-        .map_err(|_| "Invalid Shutdown Signature".to_string())?;
-
-    // 3. Send shutdown
-    let _ = state.shutdown_tx.send(());
-    Ok("Server shutting down in 5 seconds...".into())
-}
-
-// --- Permissions ---
-
-async fn permissions_handler(
-    State(state): State<Arc<AppState>>,
-    Json((requester, new_perms, sig_hex)): Json<(String, Permissions, String)>,
-) -> Result<String, String> {
-    let local_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
-
-    // 1. Check authorization: only the Host or the local server identity may update permissions.
-    {
-        let registry = read_registry(&state);
-        let node = registry
-            .nodes
-            .get(&requester)
-            .ok_or_else(|| "Node not found in registry".to_string())?;
-
-        if node.role != NodeRole::Host && requester != local_pub_key {
-            return Err("Only the Host or local node can update permissions".into());
-        }
-    }
-
-    // 2. Verify signature (no lock needed)
-    let req_key = decode_pubkey(&requester)?;
-    let signature = decode_signature(&sig_hex)?;
-
-    let perm_bytes = serde_json::to_vec(&new_perms).map_err(|_| "Serialization Error")?;
-    req_key
-        .verify(&perm_bytes, &signature)
-        .map_err(|_| "Invalid Permission Signature".to_string())?;
-
-    // 3. Update permissions (write lock)
-    let mut registry = write_registry(&state);
-    let node = registry
-        .nodes
-        .get_mut(&requester)
-        .ok_or_else(|| "Node not found in registry".to_string())?;
-
-    node.permissions = new_perms;
-    registry.save(&state.root).map_err(|e| e.to_string())?;
-    Ok("Permissions updated.".into())
-}
-
-// --- Push ---
-
-async fn push_handler(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<PushPayload>,
-) -> impl IntoResponse {
-    // 1. Check permissions (read lock)
-    {
-        let registry = read_registry(&state);
-        let my_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
-
-        let my_node = match registry.nodes.get(&my_pub_key) {
-            Some(n) => n,
-            None => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Receiver not in registry",
-                )
-            }
-        };
-
-        if !my_node.permissions.allow_remote_push {
-            return error_response(StatusCode::FORBIDDEN, "Remote push not allowed");
-        }
-
-        if !registry.nodes.contains_key(&payload.pub_key) {
-            return error_response(StatusCode::FORBIDDEN, "Sender not registered");
-        }
-    }
-
-    // 2. Verify signature (no lock)
-    let verifying_key = match decode_pubkey(&payload.pub_key) {
-        Ok(vk) => vk,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-    };
-
-    let signature = match decode_signature(&payload.sig_hex) {
-        Ok(sig) => sig,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-    };
-
-    let mut to_verify = payload.filename.as_bytes().to_vec();
-    to_verify.extend_from_slice(b"|");
-    to_verify.extend_from_slice(payload.content_hash.as_bytes());
-
-    if verifying_key.verify(&to_verify, &signature).is_err() {
-        return error_response(StatusCode::UNAUTHORIZED, "Invalid signature");
-    }
-
-    // 3. Verify content and save (no lock)
-    let content = match hex::decode(&payload.content_hex) {
-        Ok(c) => c,
-        Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &format!("Invalid content hex: {}", e),
-            )
-        }
-    };
-
-    let actual_hash = hex::encode(Sha256::digest(&content));
-    if actual_hash != payload.content_hash {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "Content hash mismatch - possible tampering",
-        );
-    }
-
-    let recv_dir = state.root.join("received");
-    if let Err(e) = fs::create_dir_all(&recv_dir) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Failed to create dir: {}", e),
-        );
-    }
-
-    let safe_name = sanitize_filename(&payload.filename);
-    let target = recv_dir.join(&safe_name);
-
-    if let Err(e) = write_file_atomic(&target, &content) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Failed to write file: {}", e),
-        );
-    }
-
-    let short_key = &payload.pub_key[..16.min(payload.pub_key.len())];
-    let msg = format!("File received: {} (from {})", payload.filename, short_key);
-
-    (StatusCode::OK, msg).into_response()
-}
-
-// --- Helper functions ---
-
-fn error_response(status: StatusCode, msg: &str) -> axum::response::Response {
-    (status, msg.to_string()).into_response()
-}
-
-fn decode_pubkey(pub_key: &str) -> Result<VerifyingKey, String> {
-    let bytes = hex::decode(pub_key).map_err(|_| "Invalid pubkey hex".to_string())?;
-    let array: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| "Pubkey must be 32 bytes".to_string())?;
-    VerifyingKey::from_bytes(&array).map_err(|_| "Invalid Ed25519 public key".to_string())
-}
-
-fn decode_signature(sig_hex: &str) -> Result<Signature, String> {
-    let bytes = hex::decode(sig_hex).map_err(|_| "Invalid signature hex".to_string())?;
-    let array: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| "Signature must be 64 bytes".to_string())?;
-    Ok(Signature::from_bytes(&array))
-}
-
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .expect("target path always has a parent directory");
-    fs::create_dir_all(dir)?;
-
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = dir.join(tmp_name);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-fn sanitize_filename(filename: &str) -> String {
-    let cleaned: String = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| {
-            s.chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| "unnamed_file".to_string());
-
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let is_reserved = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    );
-
-    if is_reserved {
-        format!("_{}", cleaned)
-    } else {
-        cleaned
-    }
-}
-
-// --- Server startup ---
-
-pub async fn run_server(root: PathBuf, port: u16) -> Result<()> {
-    let mut registry = NetworkRegistry::load(&root)?;
-    let id = get_or_create_identity(&root)?;
-    let pub_key = hex::encode(id.verifying_key().to_bytes());
-
-    if !registry.nodes.contains_key(&pub_key) {
-        let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
-        let my_info = NodeInfo {
-            pub_key: pub_key.clone(),
-            role: if host_exists {
-                NodeRole::Member
-            } else {
-                NodeRole::Host
-            },
-            address: format!("127.0.0.1:{}", port),
-            permissions: Permissions::default(),
-        };
-        registry.nodes.insert(pub_key, my_info);
-        registry.save(&root)?;
-    }
-
-    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
-
-    let shared_state = Arc::new(AppState {
-        root: root.clone(),
-        registry: RwLock::new(registry),
-        shutdown_tx: tx,
-        identity: id,
-    });
-
-    let app = Router::new()
-        .route("/handshake", get(handshake_handler))
-        .route("/join", post(join_handler))
-        .route("/vote", post(vote_handler))
-        .route("/shutdown", post(shutdown_handler))
-        .route("/permissions", post(permissions_handler))
-        .route("/push", post(push_handler))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .with_state(shared_state);
-
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("ProtoVCS Node online at {}", addr);
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = rx.recv() => println!("Remote shutdown signal received."),
-                _ = tokio::signal::ctrl_c() => println!("Ctrl+C received."),
-            }
-            println!("Stopping server...");
-        })
-        .await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ed25519_dalek::Signer;
-
-    fn make_temp_dir(label: &str) -> PathBuf {
+impl TempNode {
+    fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "protovcs-net-{}-{}-{}",
+            "protovcs-net-it-{}-{}-{}",
             label,
             std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(dir.join(".protovcs")).unwrap();
-        dir
+        fs::create_dir_all(&dir).expect("failed to create temp node dir");
+        let node = Self { path: dir };
+        node.run_ok(&["init"]);
+        node
     }
 
-    fn make_test_state(root: PathBuf, local_key: SigningKey, registry: NetworkRegistry) -> Arc<AppState> {
-        let (tx, _) = tokio::sync::broadcast::channel(1);
-        Arc::new(AppState {
-            root,
-            registry: RwLock::new(registry),
-            shutdown_tx: tx,
-            identity: local_key,
-        })
+    fn path(&self) -> &Path {
+        &self.path
     }
 
-    #[test]
-    fn corrupt_registry_returns_error() {
-        let dir = make_temp_dir("corrupt-reg");
-        fs::write(dir.join(".protovcs/registry.json"), "{not valid json").unwrap();
-        assert!(NetworkRegistry::load(&dir).is_err());
-        let _ = fs::remove_dir_all(&dir);
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .current_dir(&self.path)
+            .args(args)
+            .output()
+            .expect("failed to spawn ProtoVCS binary")
     }
 
-    #[test]
-    fn prune_expired_challenges_removes_only_expired() {
-        let mut reg = NetworkRegistry::default();
-        reg.challenges.insert("expired".to_string(), 100);
-        reg.challenges.insert("boundary".to_string(), 200);
-        reg.challenges.insert("active".to_string(), 201);
-
-        reg.prune_expired_challenges(200);
-        assert!(!reg.challenges.contains_key("expired"));
-        assert!(!reg.challenges.contains_key("boundary"));
-        assert!(reg.challenges.contains_key("active"));
-    }
-
-    #[tokio::test]
-    async fn member_cannot_self_update_permissions() {
-        let dir = make_temp_dir("perm-auth");
-        let host_key = SigningKey::from_bytes(&[1u8; 32]);
-        let member_key = SigningKey::from_bytes(&[2u8; 32]);
-        let member_pub = hex::encode(member_key.verifying_key().to_bytes());
-
-        let mut reg = NetworkRegistry::default();
-        reg.nodes.insert(
-            member_pub.clone(),
-            NodeInfo {
-                pub_key: member_pub.clone(),
-                role: NodeRole::Member,
-                address: "127.0.0.1:4444".into(),
-                permissions: Permissions::default(),
-            },
+    fn run_ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "command `proto {:?}` failed (status {:?})\nstdout: {}\nstderr: {}",
+            args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-
-        let perms = Permissions {
-            allow_read: true,
-            allow_write: true,
-            allow_remote_push: true,
-        };
-        let sig_hex = hex::encode(member_key.sign(&serde_json::to_vec(&perms).unwrap()).to_bytes());
-        let state = make_test_state(dir.clone(), host_key, reg);
-
-        let res = permissions_handler(State(state), Json((member_pub, perms, sig_hex))).await;
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Only the Host"));
-        let _ = fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    #[tokio::test]
-    async fn vote_rejects_self_vote_and_unregistered_candidate() {
-        let dir = make_temp_dir("vote-guards");
-        let local_key = SigningKey::from_bytes(&[1u8; 32]);
-        let voter_key = SigningKey::from_bytes(&[2u8; 32]);
-        let voter_pub = hex::encode(voter_key.verifying_key().to_bytes());
-
-        let mut reg = NetworkRegistry::default();
-        reg.nodes.insert(
-            voter_pub.clone(),
-            NodeInfo {
-                pub_key: voter_pub.clone(),
-                role: NodeRole::Member,
-                address: "127.0.0.1:4444".into(),
-                permissions: Permissions::default(),
-            },
+    fn run_err(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            !out.status.success(),
+            "expected `proto {:?}` to fail, but it succeeded\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-
-        let state = make_test_state(dir.clone(), local_key, reg);
-
-        let self_sig = hex::encode(voter_key.sign(voter_pub.as_bytes()).to_bytes());
-        let self_res = vote_handler(
-            State(Arc::clone(&state)),
-            Json((voter_pub.clone(), voter_pub.clone(), self_sig)),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         )
-        .await;
-        assert!(self_res.unwrap_err().contains("yourself"));
-
-        let unknown = "f".repeat(64);
-        let unk_sig = hex::encode(voter_key.sign(unknown.as_bytes()).to_bytes());
-        let unk_res = vote_handler(State(state), Json((unknown, voter_pub, unk_sig))).await;
-        assert!(unk_res.unwrap_err().contains("not a member"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn sanitize_filename_handles_windows_reserved_names() {
-        assert_eq!(sanitize_filename("CON"), "_CON");
-        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
-        assert_eq!(sanitize_filename("../COM1.log"), "_COM1.log");
-        assert_eq!(sanitize_filename("normal_file.rs"), "normal_file.rs");
-    }
-
-    #[tokio::test]
-    async fn join_strips_client_permissions_and_preserves_existing_node() {
-        let dir = make_temp_dir("join-hardening");
-        let host_key = SigningKey::from_bytes(&[1u8; 32]);
-        let host_pub = hex::encode(host_key.verifying_key().to_bytes());
-        let client_key = SigningKey::from_bytes(&[3u8; 32]);
-        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
-
-        let mut reg = NetworkRegistry::default();
-        reg.nodes.insert(
-            host_pub.clone(),
-            NodeInfo {
-                pub_key: host_pub,
-                role: NodeRole::Host,
-                address: "127.0.0.1:3333".into(),
-                permissions: Permissions::default(),
-            },
+    fn run_output_text(&self, args: &[&str]) -> (bool, String) {
+        let out = self.run(args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-        let nonce1 = "aa".repeat(32);
-        let nonce2 = "bb".repeat(32);
-        let nonce_exp = "cc".repeat(32);
-        let now = now_secs();
-        reg.challenges.insert(nonce1.clone(), now + 60);
-        reg.challenges.insert(nonce2.clone(), now + 60);
-        reg.challenges.insert(nonce_exp.clone(), now.saturating_sub(5));
+        (out.status.success(), text)
+    }
 
-        let state = make_test_state(dir.clone(), host_key, reg);
-
-        // Expired challenge reports expired (not "invalid or reused")
-        let exp_sig = hex::encode(client_key.sign(nonce_exp.as_bytes()).to_bytes());
-        let exp_res = join_handler(
-            State(Arc::clone(&state)),
-            Json(JoinPayload {
-                info: NodeInfo {
-                    pub_key: client_pub.clone(),
-                    role: NodeRole::Host,
-                    address: "127.0.0.1:5555".into(),
-                    permissions: Permissions {
-                        allow_read: true,
-                        allow_write: true,
-                        allow_remote_push: true,
-                    },
-                },
-                sig_hex: exp_sig,
-                nonce_hex: nonce_exp,
-            }),
-        )
-        .await;
-        assert!(exp_res.unwrap_err().contains("expired"));
-
-        // First join strips claimed Host role & permissions
-        let sig1 = hex::encode(client_key.sign(nonce1.as_bytes()).to_bytes());
-        let res1 = join_handler(
-            State(Arc::clone(&state)),
-            Json(JoinPayload {
-                info: NodeInfo {
-                    pub_key: client_pub.clone(),
-                    role: NodeRole::Host,
-                    address: "127.0.0.1:5555".into(),
-                    permissions: Permissions {
-                        allow_read: true,
-                        allow_write: true,
-                        allow_remote_push: true,
-                    },
-                },
-                sig_hex: sig1,
-                nonce_hex: nonce1,
-            }),
-        )
-        .await;
-        assert!(res1.unwrap().contains("Member"));
-        {
-            let mut r = write_registry(&state);
-            let n = r.nodes.get_mut(&client_pub).unwrap();
-            assert_eq!(n.role, NodeRole::Member);
-            assert_eq!(n.permissions, Permissions::default());
-            // Grant a permission locally, then ensure re-join does not wipe it
-            n.permissions.allow_remote_push = true;
+    fn write(&self, rel: &str, contents: &[u8]) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("failed to create parent dirs");
         }
-
-        // Re-join updates address only without resetting permissions
-        let sig2 = hex::encode(client_key.sign(nonce2.as_bytes()).to_bytes());
-        let res2 = join_handler(
-            State(Arc::clone(&state)),
-            Json(JoinPayload {
-                info: NodeInfo {
-                    pub_key: client_pub.clone(),
-                    role: NodeRole::Member,
-                    address: "127.0.0.1:6666".into(),
-                    permissions: Permissions::default(),
-                },
-                sig_hex: sig2,
-                nonce_hex: nonce2,
-            }),
-        )
-        .await;
-        assert!(res2.unwrap().contains("Already registered"));
-        let r = read_registry(&state);
-        let n = r.nodes.get(&client_pub).unwrap();
-        assert_eq!(n.address, "127.0.0.1:6666");
-        assert!(n.permissions.allow_remote_push);
-
-        let _ = fs::remove_dir_all(&dir);
+        fs::write(&full, contents).expect("failed to write test file");
+        full
     }
+
+    fn load_signing_key(&self) -> SigningKey {
+        let key_bytes = fs::read(self.path.join(".protovcs/identity.key"))
+            .expect("expected identity.key to exist");
+        let arr: [u8; 32] = key_bytes.try_into().expect("identity.key must be 32 bytes");
+        SigningKey::from_bytes(&arr)
+    }
+
+    /// Starts `proto serve` with retry on ephemeral-port collision and verifies
+    /// application-level readiness via `GET /handshake`.
+    fn start_server(&self) -> RunningServer {
+        let mut last_err = String::new();
+        for _ in 0..5 {
+            let port = pick_free_port();
+            let mut child = Command::new(BIN)
+                .current_dir(&self.path)
+                .args(["serve", &port.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn proto serve");
+
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if let Ok(Some(status)) = child.try_wait() {
+                    last_err = format!("server exited early with status {:?} on port {}", status, port);
+                    break;
+                }
+                if let Ok((code, body)) = raw_http(port, "GET", "/handshake", None) {
+                    if code == 200 && body.starts_with("CHALLENGE:") {
+                        return RunningServer { child, port };
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        panic!("ProtoVCS server failed to become ready: {}", last_err);
+    }
+}
+
+impl Drop for TempNode {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct RunningServer {
+    child: Child,
+    port: u16,
+}
+
+impl RunningServer {
+    fn addr(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn pick_free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+/// Minimal synchronous HTTP/1.1 client over std::net::TcpStream (zero extra dependencies).
+fn raw_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+) -> std::io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let body = json_body.unwrap_or("");
+    let req = if json_body.is_some() {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method, path, port, body.len(), body
+        )
+    } else {
+        format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            method, path, port
+        )
+    };
+
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status_code, resp_body.to_string()))
+}
+
+fn fetch_challenge(port: u16) -> String {
+    let (code, body) = raw_http(port, "GET", "/handshake", None).expect("handshake request failed");
+    assert_eq!(code, 200, "unexpected handshake status {}: {}", code, body);
+    body.strip_prefix("CHALLENGE:")
+        .expect("handshake response missing CHALLENGE: prefix")
+        .trim()
+        .to_string()
+}
+
+fn build_signed_push_json(key: &SigningKey, filename: &str, content: &[u8]) -> String {
+    let pub_key = hex::encode(key.verifying_key().to_bytes());
+    let content_hash = hex::encode(Sha256::digest(content));
+    let mut to_sign = filename.as_bytes().to_vec();
+    to_sign.extend_from_slice(b"|");
+    to_sign.extend_from_slice(content_hash.as_bytes());
+    let sig_hex = hex::encode(key.sign(&to_sign).to_bytes());
+
+    serde_json::json!({
+        "pub_key": pub_key,
+        "filename": filename,
+        "content_hex": hex::encode(content),
+        "sig_hex": sig_hex,
+        "content_hash": content_hash,
+    })
+    .to_string()
+}
+
+#[test]
+fn push_rejected_without_remote_push_permission() {
+    let host = TempNode::new("push-no-perm-host");
+    let peer = TempNode::new("push-no-perm-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    let join_text = peer.run_ok(&["join", &addr]);
+    assert!(join_text.contains("Accepted"), "join output: {}", join_text);
+
+    let file = peer.write("secret.txt", b"should not arrive");
+    let push_err = peer.run_err(&["push", file.to_str().unwrap(), &addr]);
+    assert!(
+        push_err.contains("Remote push not allowed"),
+        "unexpected push error: {}",
+        push_err
+    );
+    assert!(!host.path().join("received/secret.txt").exists());
+}
+
+#[test]
+fn push_rejected_for_non_registered_sender() {
+    let host = TempNode::new("push-unreg-host");
+    let outsider = TempNode::new("push-unreg-outsider");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    let perm_out = host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    assert!(perm_out.contains("Permissions updated"));
+
+    let file = outsider.write("intruder.txt", b"hello");
+    let push_err = outsider.run_err(&["push", file.to_str().unwrap(), &addr]);
+    assert!(
+        push_err.contains("Sender not registered"),
+        "unexpected push error: {}",
+        push_err
+    );
+    assert!(!host.path().join("received/intruder.txt").exists());
+}
+
+#[test]
+fn authorized_push_succeeds_and_writes_file() {
+    let host = TempNode::new("push-auth-host");
+    let peer = TempNode::new("push-auth-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    let join_text = peer.run_ok(&["join", &addr]);
+    assert!(join_text.contains("Accepted"), "join output: {}", join_text);
+
+    let payload = b"verified decentralized payload";
+    let file = peer.write("payload.txt", payload);
+    let push_out = peer.run_ok(&["push", file.to_str().unwrap(), &addr]);
+    assert!(push_out.contains("File pushed successfully!"));
+
+    let received = host.path().join("received/payload.txt");
+    assert!(received.exists(), "expected received file at {:?}", received);
+    assert_eq!(fs::read(received).unwrap(), payload);
+}
+
+#[test]
+fn push_tamper_rejected_and_not_written() {
+    let host = TempNode::new("push-tamper-host");
+    let peer = TempNode::new("push-tamper-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    let join_text = peer.run_ok(&["join", &addr]);
+    assert!(join_text.contains("Accepted"), "join output: {}", join_text);
+
+    let file = peer.write("clean.txt", b"original signed content");
+    let push_err = peer.run_err(&["push", file.to_str().unwrap(), &addr, "--tamper"]);
+    assert!(
+        push_err.contains("hash mismatch") || push_err.contains("tampering"),
+        "unexpected tamper error: {}",
+        push_err
+    );
+    assert!(!host.path().join("received/clean.txt").exists());
+}
+
+#[test]
+fn push_forged_signature_rejected() {
+    let host = TempNode::new("push-forged-host");
+    let peer = TempNode::new("push-forged-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    peer.run_ok(&["join", &addr]);
+
+    // Claim peer's registered pubkey, but sign with an attacker key.
+    let peer_key = peer.load_signing_key();
+    let attacker_key = SigningKey::from_bytes(&[99u8; 32]);
+    let content = b"forged message";
+    let content_hash = hex::encode(Sha256::digest(content));
+    let mut to_sign = b"forged.txt|".to_vec();
+    to_sign.extend_from_slice(content_hash.as_bytes());
+    let forged_sig = hex::encode(attacker_key.sign(&to_sign).to_bytes());
+
+    let payload = serde_json::json!({
+        "pub_key": hex::encode(peer_key.verifying_key().to_bytes()),
+        "filename": "forged.txt",
+        "content_hex": hex::encode(content),
+        "sig_hex": forged_sig,
+        "content_hash": content_hash,
+    })
+    .to_string();
+
+    let (code, body) = raw_http(server.port, "POST", "/push", Some(&payload)).unwrap();
+    assert_eq!(code, 401, "expected 401 Unauthorized, got {}: {}", code, body);
+    assert!(!host.path().join("received/forged.txt").exists());
+}
+
+#[test]
+fn push_path_traversal_does_not_escape_received_dir() {
+    let host = TempNode::new("push-traversal-host");
+    let peer = TempNode::new("push-traversal-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    peer.run_ok(&["join", &addr]);
+
+    let peer_key = peer.load_signing_key();
+    let payload = build_signed_push_json(&peer_key, "../../escaped.txt", b"escape attempt");
+    let (_code, _body) = raw_http(server.port, "POST", "/push", Some(&payload)).unwrap();
+
+    // Regardless of whether the server rejects or sanitizes, nothing may escape `received/`.
+    assert!(!host.path().join("escaped.txt").exists());
+    if let Some(parent) = host.path().parent() {
+        assert!(!parent.join("escaped.txt").exists());
+    }
+}
+
+#[test]
+fn join_replay_nonce_rejected() {
+    let host = TempNode::new("join-replay-host");
+    let peer = TempNode::new("join-replay-peer");
+    let server = host.start_server();
+
+    peer.run_ok(&["whoami"]); // ensure identity.key exists
+    let peer_key = peer.load_signing_key();
+    let nonce = fetch_challenge(server.port);
+    let sig_hex = hex::encode(peer_key.sign(nonce.as_bytes()).to_bytes());
+
+    let join_json = serde_json::json!({
+        "info": {
+            "pub_key": hex::encode(peer_key.verifying_key().to_bytes()),
+            "role": "Member",
+            "address": "127.0.0.1",
+            "permissions": {
+                "allow_read": false,
+                "allow_write": false,
+                "allow_remote_push": false
+            }
+        },
+        "sig_hex": sig_hex,
+        "nonce_hex": nonce
+    })
+    .to_string();
+
+    let (code1, body1) = raw_http(server.port, "POST", "/join", Some(&join_json)).unwrap();
+    assert_eq!(code1, 200, "first join failed: {}", body1);
+    assert!(body1.contains("Accepted"), "unexpected first join body: {}", body1);
+
+    let (_code2, body2) = raw_http(server.port, "POST", "/join", Some(&join_json)).unwrap();
+    assert!(
+        body2.contains("Invalid or reused handshake challenge"),
+        "expected replay rejection, got: {}",
+        body2
+    );
+}
+
+#[test]
+fn concurrent_authorized_pushes_succeed_without_corruption() {
+    let host = TempNode::new("push-concurrent-host");
+    let peer = TempNode::new("push-concurrent-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    peer.run_ok(&["join", &addr]);
+
+    let peer_key = peer.load_signing_key();
+    let port = server.port;
+
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let key_bytes = peer_key.to_bytes();
+            thread::spawn(move || {
+                let key = SigningKey::from_bytes(&key_bytes);
+                let name = format!("file_{}.txt", i);
+                let content = format!("concurrent-payload-{}", i).into_bytes();
+                let payload = build_signed_push_json(&key, &name, &content);
+                let (code, body) = raw_http(port, "POST", "/push", Some(&payload)).unwrap();
+                assert_eq!(code, 200, "push {} failed: {}", i, body);
+                (name, content)
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let (name, expected) = h.join().unwrap();
+        let actual = fs::read(host.path().join("received").join(&name)).unwrap();
+        assert_eq!(actual, expected, "corrupted file {}", name);
+    }
+}
+
+#[test]
+fn oversized_push_payload_is_rejected() {
+    let host = TempNode::new("push-oversize-host");
+    let server = host.start_server();
+
+    // Send a Content-Length header larger than the 16 MiB server limit.
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let fake_len = 17 * 1024 * 1024;
+    let req = format!(
+        "POST /push HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{{",
+        server.port, fake_len
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let status = resp
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("");
+    assert_ne!(status, "200", "oversized payload must not succeed: {}", resp);
+}
+
+#[test]
+fn member_cannot_modify_permissions_or_shutdown_host() {
+    let host = TempNode::new("member-auth-host");
+    let member = TempNode::new("member-auth-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    let join_text = member.run_ok(&["join", &addr]);
+    assert!(
+        join_text.contains("Joined as Member"),
+        "first remote joiner must be Member when server is Host, got: {}",
+        join_text
+    );
+
+    // Note: checks response text because network.rs currently returns Result<String, String>
+    // (which Axum can serialize as HTTP 200 unless migrated to (StatusCode, String)).
+    let (_, perm_text) = member.run_output_text(&[
+        "permissions",
+        "--allow-push",
+        "true",
+        "--address",
+        &addr,
+    ]);
+    assert!(
+        perm_text.contains("Only the Host"),
+        "member must not modify permissions, got: {}",
+        perm_text
+    );
+
+    let (_, shut_text) = member.run_output_text(&["shutdown", &addr]);
+    assert!(
+        shut_text.contains("Only the Host"),
+        "member must not shut down host, got: {}",
+        shut_text
+    );
+}
+
+#[test]
+fn host_shutdown_stops_server_cleanly() {
+    let host = TempNode::new("host-shutdown");
+    let mut server = host.start_server();
+    let addr = server.addr();
+
+    let shut_text = host.run_ok(&["shutdown", &addr]);
+    assert!(
+        shut_text.contains("shutting down"),
+        "unexpected shutdown response: {}",
+        shut_text
+    );
+    assert!(
+        server.wait_exit(Duration::from_secs(5)),
+        "expected server to exit after host shutdown"
+    );
 }

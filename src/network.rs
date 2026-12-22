@@ -212,7 +212,7 @@ async fn join_handler(
         let mut registry = write_registry(&state);
         let now = now_secs();
 
-        let check = match registry.challenges.remove(&payload.nonce_hex) {
+        let check: Result<(), String> = match registry.challenges.remove(&payload.nonce_hex) {
             Some(expiry) if now > expiry => Err("Handshake challenge expired".into()),
             None => Err("Invalid or reused handshake challenge".into()),
             Some(_) => Ok(()),
