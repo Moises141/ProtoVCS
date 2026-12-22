@@ -1,4 +1,5 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -10,18 +11,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Validate a 64-character SHA-256 hex digest and resolve its path under `.protovcs/objects/<xx>/<rest>`.
-pub fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
+/// Normalize a 64-character SHA-256 hex digest to lowercase.
+pub fn normalize_hash(hash: &str) -> Result<String> {
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Invalid SHA-256 object hash: {}", hash);
     }
+    Ok(hash.to_ascii_lowercase())
+}
+
+/// Validate a 64-character SHA-256 hex digest and resolve its path under `.protovcs/objects/<xx>/<rest>`.
+pub fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
+    let hash = normalize_hash(hash)?;
     Ok(root
         .join(".protovcs/objects")
         .join(&hash[..2])
         .join(&hash[2..]))
 }
 
+/// Reject branch names that could escape `refs/heads/` or confuse ref parsing.
+pub fn validate_branch_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.starts_with('.')
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        bail!("Invalid branch name: '{}'", name);
+    }
+    Ok(())
+}
+
+fn branch_ref_path(root: &Path, branch: &str) -> Result<PathBuf> {
+    validate_branch_name(branch)?;
+    Ok(root.join(".protovcs/refs/heads").join(branch))
+}
+
 /// Resolve `.protovcs/HEAD` into `(commit_hash, branch_name)`.
+/// Only `ref: refs/heads/<branch>` or a detached 64-char commit hash are accepted.
 pub fn resolve_head(root: &Path) -> Result<(Option<String>, Option<String>)> {
     let head_path = root.join(".protovcs/HEAD");
 
@@ -32,27 +60,72 @@ pub fn resolve_head(root: &Path) -> Result<(Option<String>, Option<String>)> {
     let head_content = fs::read_to_string(&head_path)?.trim().to_string();
 
     if let Some(ref_name) = head_content.strip_prefix("ref: ") {
-        let ref_path = root.join(".protovcs").join(ref_name);
         let branch = ref_name
             .strip_prefix("refs/heads/")
-            .unwrap_or(ref_name)
-            .to_string();
+            .ok_or_else(|| anyhow::anyhow!("HEAD ref must be under refs/heads/: {:?}", ref_name))?;
+        let ref_path = branch_ref_path(root, branch)?;
 
         if !ref_path.exists() {
-            return Ok((None, Some(branch)));
+            return Ok((None, Some(branch.to_string())));
         }
 
         let hash = fs::read_to_string(&ref_path)?.trim().to_string();
         if hash.is_empty() {
-            return Ok((None, Some(branch)));
+            return Ok((None, Some(branch.to_string())));
         }
 
-        Ok((Some(hash), Some(branch)))
+        Ok((Some(normalize_hash(&hash)?), Some(branch.to_string())))
     } else if !head_content.is_empty() {
-        Ok((Some(head_content), None))
+        Ok((Some(normalize_hash(&head_content)?), None))
     } else {
         Ok((None, None))
     }
+}
+
+fn read_object_bytes(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    let hash = normalize_hash(hash)?;
+    let path = object_path(root, &hash)?;
+    if !path.exists() {
+        bail!("Missing object {}", hash);
+    }
+    fs::read(&path).with_context(|| format!("Failed to read object {}", hash))
+}
+
+/// Load a tree object and confirm its canonical hash matches `hash`.
+pub fn read_verified_tree(root: &Path, hash: &str) -> Result<Tree> {
+    let hash = normalize_hash(hash)?;
+    let bytes = read_object_bytes(root, &hash)?;
+    let tree: Tree = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Corrupt tree object: {}", hash))?;
+    let actual = tree.hash();
+    if actual != hash {
+        bail!(
+            "Corrupt tree object {}: expected hash {}, got {}",
+            hash,
+            hash,
+            actual
+        );
+    }
+    Ok(tree)
+}
+
+/// Load a commit object, confirm its hash, and verify the author signature.
+pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
+    let hash = normalize_hash(hash)?;
+    let bytes = read_object_bytes(root, &hash)?;
+    let commit: Commit = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Corrupt commit object: {}", hash))?;
+    let actual = commit.hash();
+    if actual != hash {
+        bail!(
+            "Corrupt commit object {}: expected hash {}, got {}",
+            hash,
+            hash,
+            actual
+        );
+    }
+    commit.verify_signature()?;
+    Ok(commit)
 }
 
 /// Compute the SHA-256 hex digest of a file using streaming I/O.
@@ -158,7 +231,7 @@ impl Tree {
 }
 
 /// A commit object links a tree snapshot to its history and metadata.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Commit {
     /// Hash of the root Tree object.
     pub tree: String,
@@ -170,9 +243,89 @@ pub struct Commit {
     pub timestamp: u64,
     /// Human-readable commit message.
     pub message: String,
+    /// Hex-encoded Ed25519 signature over the unsigned commit payload.
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct CommitSigningBody<'a> {
+    tree: &'a str,
+    parents: &'a [String],
+    author: &'a str,
+    timestamp: u64,
+    message: &'a str,
 }
 
 impl Commit {
+    /// Bytes signed by the author. The stored object hash also covers `signature`.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let body = CommitSigningBody {
+            tree: &self.tree,
+            parents: &self.parents,
+            author: &self.author,
+            timestamp: self.timestamp,
+            message: &self.message,
+        };
+        let mut bytes = b"PROTOVCS:COMMIT:v1|".to_vec();
+        bytes.extend_from_slice(
+            serde_json::to_string(&body)
+                .expect("commit signing serialization failed")
+                .as_bytes(),
+        );
+        bytes
+    }
+
+    /// Create a commit authored and signed by `signing_key`.
+    pub fn create_signed(
+        tree: String,
+        parents: Vec<String>,
+        signing_key: &SigningKey,
+        timestamp: u64,
+        message: String,
+    ) -> Result<Self> {
+        let _ = normalize_hash(&tree)?;
+        for parent in &parents {
+            let _ = normalize_hash(parent)?;
+        }
+        let mut commit = Commit {
+            tree,
+            parents,
+            author: hex::encode(signing_key.verifying_key().to_bytes()),
+            timestamp,
+            message,
+            signature: String::new(),
+        };
+        commit.signature = hex::encode(signing_key.sign(&commit.signing_bytes()).to_bytes());
+        Ok(commit)
+    }
+
+    /// Verify that `signature` was produced by `author` over the unsigned payload.
+    pub fn verify_signature(&self) -> Result<()> {
+        let author_bytes = hex::decode(&self.author)
+            .map_err(|_| anyhow::anyhow!("Invalid commit author hex"))?;
+        let author_array: [u8; 32] = author_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Commit author must be a 32-byte Ed25519 public key"))?;
+        let verifying_key = VerifyingKey::from_bytes(&author_array)
+            .map_err(|_| anyhow::anyhow!("Invalid commit author public key"))?;
+
+        let sig_bytes = hex::decode(&self.signature)
+            .map_err(|_| anyhow::anyhow!("Invalid commit signature hex"))?;
+        let sig_array: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
+        let signature = Signature::from_bytes(&sig_array);
+
+        verifying_key
+            .verify(&self.signing_bytes(), &signature)
+            .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
+        let _ = normalize_hash(&self.tree)?;
+        for parent in &self.parents {
+            let _ = normalize_hash(parent)?;
+        }
+        Ok(())
+    }
+
     /// Compute the deterministic SHA-256 hash of this commit's canonical JSON.
     pub fn hash(&self) -> String {
         let canonical = serde_json::to_string(self).expect("commit serialization failed");
@@ -181,6 +334,7 @@ impl Commit {
 
     /// Persist the commit as a loose object and return its hash.
     pub fn store(&self, root: &Path) -> Result<String> {
+        self.verify_signature()?;
         let hash = self.hash();
         write_object(root, &hash, self)?;
         Ok(hash)
@@ -291,6 +445,41 @@ mod tests {
         // Storing the same object again should succeed without corrupting or failing on Windows.
         assert_eq!(tree.store(&dir).unwrap(), hash);
         assert_eq!(fs::read(&obj_path).unwrap(), first_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_head_rejects_refs_outside_heads() {
+        let dir = make_temp_dir("head-escape");
+        fs::create_dir_all(dir.join(".protovcs/refs/heads")).unwrap();
+        fs::write(dir.join(".protovcs/HEAD"), "ref: ../secret-ref\n").unwrap();
+        assert!(resolve_head(&dir).is_err());
+        fs::write(dir.join(".protovcs/HEAD"), "ref: refs/heads/../../outside\n").unwrap();
+        assert!(resolve_head(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tampered_commit_and_tree_are_rejected() {
+        let dir = make_temp_dir("tamper-objects");
+        fs::create_dir_all(dir.join(".protovcs/objects")).unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut entries = HashMap::new();
+        entries.insert("a.txt".to_string(), "b".repeat(64));
+        let tree = Tree { entries };
+        let tree_hash = tree.store(&dir).unwrap();
+        let commit = Commit::create_signed(tree_hash.clone(), vec![], &key, 1, "ok".into()).unwrap();
+        let commit_hash = commit.store(&dir).unwrap();
+
+        let commit_path = object_path(&dir, &commit_hash).unwrap();
+        let mut tampered = commit.clone();
+        tampered.message = "TAMPERED".into();
+        fs::write(&commit_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(read_verified_commit(&dir, &commit_hash).is_err());
+
+        let tree_path = object_path(&dir, &tree_hash).unwrap();
+        fs::write(&tree_path, br#"{"entries":{"a.txt":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}"#).unwrap();
+        assert!(read_verified_tree(&dir, &tree_hash).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

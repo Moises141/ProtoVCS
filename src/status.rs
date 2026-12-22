@@ -3,7 +3,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
 use walkdir::WalkDir;
-use crate::objects::{hash_file, object_path, resolve_head, Commit, Index, Tree};
+use crate::objects::{hash_file, read_verified_commit, read_verified_tree, resolve_head, Index};
 
 #[derive(Debug, Default)]
 pub struct Status {
@@ -33,7 +33,7 @@ pub fn get_status(root: &Path) -> Result<Status> {
     let mut status = Status::default();
     compute_staged(&head_tree, &index, &mut status.staged);
     compute_unstaged(&working, &index, &mut status.unstaged);
-    compute_untracked(&working, &index, &head_tree, &mut status.untracked);
+    compute_untracked(&working, &index, &mut status.untracked);
 
     Ok(status)
 }
@@ -43,20 +43,8 @@ fn get_head_tree(root: &Path) -> Result<HashMap<String, String>> {
         return Ok(HashMap::new());
     };
 
-    let commit_obj_path = object_path(root, &commit_hash)?;
-    if !commit_obj_path.exists() {
-        return Ok(HashMap::new());
-    }
-
-    let commit: Commit = serde_json::from_reader(std::fs::File::open(&commit_obj_path)?)?;
-
-    let tree_obj_path = object_path(root, &commit.tree)?;
-    if !tree_obj_path.exists() {
-        return Ok(HashMap::new());
-    }
-
-    let tree: Tree = serde_json::from_reader(std::fs::File::open(&tree_obj_path)?)?;
-
+    let commit = read_verified_commit(root, &commit_hash)?;
+    let tree = read_verified_tree(root, &commit.tree)?;
     Ok(tree.entries)
 }
 
@@ -72,12 +60,13 @@ fn get_index(root: &Path) -> Result<HashMap<String, String>> {
 fn scan_working_tree(root: &Path) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     let protovcs_dir = root.join(".protovcs");
+    let received_dir = root.join("received");
 
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| e.path() != protovcs_dir)
-        .filter_map(|e| e.ok())
-    {
+    for entry_res in WalkDir::new(root).into_iter().filter_entry(|e| {
+        let path = e.path();
+        path != protovcs_dir && path != received_dir
+    }) {
+        let entry = entry_res?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -146,14 +135,15 @@ fn compute_unstaged(
 fn compute_untracked(
     working: &HashMap<String, String>,
     index: &HashMap<String, String>,
-    head: &HashMap<String, String>,
     untracked: &mut Vec<String>,
 ) {
     for path in working.keys() {
-        if !index.contains_key(path) && !head.contains_key(path) {
+        // Files removed from the index but still on disk are untracked, including staged deletions.
+        if !index.contains_key(path) {
             untracked.push(path.clone());
         }
     }
+    untracked.sort();
 }
 
 #[cfg(test)]

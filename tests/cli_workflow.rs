@@ -197,6 +197,14 @@ fn reset_restore_and_directory_deletion_staging() {
     repo.run_ok(&["add", "sub"]);
     let staged_del = repo.run_ok(&["status"]);
     assert!(staged_del.contains("deleted:") && staged_del.contains("sub/drop.txt"));
+    repo.write("sub/drop.txt", b"drop-back");
+    let restored_untracked = repo.run_ok(&["status"]);
+    assert!(restored_untracked.contains("deleted:") && restored_untracked.contains("sub/drop.txt"));
+    assert!(
+        restored_untracked.contains("Untracked files:") && restored_untracked.contains("sub/drop.txt"),
+        "staged deletion that reappears on disk must be untracked, got:\n{restored_untracked}"
+    );
+    fs::remove_file(repo.path().join("sub/drop.txt")).unwrap();
     repo.run_ok(&["commit", "-m", "remove drop.txt"]);
     assert!(repo.run_ok(&["status"]).contains("nothing to commit, working tree clean"));
 }
@@ -254,6 +262,49 @@ fn branch_checkout_dirty_guard_and_untracked_protection() {
     repo.run_ok(&["checkout", &c1_hash]);
     assert_eq!(repo.read("a.txt"), b"base");
     assert!(repo.run_ok(&["status"]).contains("HEAD detached at"));
+}
+
+#[test]
+fn tampered_commit_missing_object_and_head_escape_are_errors() {
+    let repo = TempRepo::new("integrity");
+    repo.run_ok(&["init"]);
+    repo.write("a.txt", b"hello");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "one"]);
+
+    let hash = fs::read_to_string(repo.path().join(".protovcs/refs/heads/main"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let obj = repo
+        .path()
+        .join(".protovcs/objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
+    let original = fs::read_to_string(&obj).unwrap();
+    fs::write(&obj, original.replace("\"one\"", "\"TAMPERED\"")).unwrap();
+    let tamper_err = repo.run_err(&["log", "--oneline"]);
+    assert!(
+        tamper_err.contains("Corrupt commit object") || tamper_err.contains("signature"),
+        "tampered commit must fail log, got: {tamper_err}"
+    );
+
+    fs::write(&obj, original).unwrap();
+    fs::remove_file(&obj).unwrap();
+    let missing_err = repo.run_err(&["status"]);
+    assert!(
+        missing_err.contains("Missing object") || missing_err.contains("Missing commit"),
+        "missing HEAD commit must fail status, got: {missing_err}"
+    );
+
+    fs::write(repo.path().join("secret-ref"), &hash).unwrap();
+    fs::write(repo.path().join(".protovcs/HEAD"), "ref: ../secret-ref\n").unwrap();
+    let head_err = repo.run_err(&["log", "--oneline"]);
+    assert!(
+        head_err.contains("HEAD ref must be under refs/heads")
+            || head_err.contains("Invalid branch name"),
+        "HEAD escape must be rejected, got: {head_err}"
+    );
 }
 
 #[test]

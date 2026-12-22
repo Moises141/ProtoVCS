@@ -4,10 +4,10 @@ ProtoVCS is an experimental decentralized version control system (VCS) built in 
 
 ## Key Features
 
-- **Cryptographic Identities:** Every node generates a unique Ed25519 keypair (`.protovcs/identity.key`) for signing commits, pushes, votes, permissions, and shutdown requests.
+- **Cryptographic Identities:** Every node generates a unique Ed25519 keypair (`.protovcs/identity.key`) for signing commits, pushes, votes, permissions, join, and shutdown requests.
 - **Git-Like Local Workflow:** `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, and `checkout` backed by content-addressed SHA-256 blobs, trees, and commits.
-- **Hardened Object & Working-Tree Handling:** Atomic temp-file writes, strict 64-character SHA-256 hash validation, path-traversal and symlink guards, untracked-file collision checks during `checkout`, and cycle detection during `log`.
-- **Peer Networking & Security Controls:** Axum HTTP node server with nonce-based `/handshake` + `/join` (expired challenge pruning and replay rejection), role-gated permissions and shutdown, self-vote and unregistered-candidate guards, body-size limits (16 MiB), Windows reserved-filename sanitization, and SHA-256 tamper detection on `/push`.
+- **Hardened Object & Working-Tree Handling:** Atomic temp-file writes, strict 64-character SHA-256 hash validation, commit/tree hash and signature checks, path-traversal and symlink guards, untracked-file collision checks during `checkout`, and cycle detection during `log`.
+- **Peer Networking & Security Controls:** Axum HTTP node server bound to `127.0.0.1` by default, nonce-based signed requests for `/join`, `/vote`, `/permissions`, `/push`, and `/shutdown` (expired challenge pruning and replay rejection), HTTP 4xx responses for auth failures, role-gated permissions and shutdown, self-vote and unregistered-candidate guards, body-size limits (16 MiB), Windows reserved-filename sanitization, and SHA-256 tamper detection on `/push`.
 - **Cross-Platform Rust Tests:** Unit and end-to-end integration test suites under `src/` and `tests/` that run identically on Windows, Linux, and macOS via `cargo test`.
 
 ## Project Structure
@@ -28,7 +28,7 @@ ProtoVCS/
 └── Roadmap.md
 ```
 
-Runtime metadata is stored inside `.protovcs/` (`objects/`, `refs/heads/`, `HEAD`, `index`, `identity.key`, `registry.json`). Received pushed files are written atomically to `received/`.
+Runtime metadata is stored inside `.protovcs/` (`objects/`, `refs/heads/`, `HEAD`, `index`, `identity.key`, `registry.json`). Received pushed files are written atomically to `received/<sender-pubkey>/`.
 
 ## Installation
 
@@ -75,8 +75,9 @@ The compiled binary will be available at `target/release/ProtoVCS` (or `target\r
 # Inspect this node's Ed25519 public key
 ./target/release/ProtoVCS whoami
 
-# Start a node server (registers itself as Host if no Host exists yet)
+# Start a node server on localhost (registers itself as Host if no Host exists yet)
 ./target/release/ProtoVCS serve 3333
+# Optional: bind a different address, for example --bind 0.0.0.0
 
 # Enable remote pushes on the Host node
 ./target/release/ProtoVCS permissions --allow-push true --address http://127.0.0.1:3333
@@ -111,7 +112,7 @@ cargo test --test network_security
 
 ## Security Notes
 
-ProtoVCS is an early-stage prototype. While object integrity, signature verification, replay protection, and permission checks are enforced at the application layer, **network traffic currently runs over plaintext HTTP** without TLS or per-IP rate limiting. Do not expose `proto serve` directly to untrusted public networks.
+ProtoVCS is an early-stage prototype. Object hashes, commit signatures, nonce-bound request signatures, and permission checks are enforced at the application layer. `serve` binds to `127.0.0.1` by default. **Network traffic still runs over plaintext HTTP** without TLS or per-IP rate limiting. Use `--bind` only on trusted networks, and do not expose the node to the public internet.
 
 ## Roadmap
 

@@ -4,7 +4,7 @@ use chrono::{DateTime, Local, TimeZone};
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::objects::{object_path, resolve_head, Commit};
+use crate::objects::{read_verified_commit, resolve_head, Commit};
 
 /// A resolved commit record ready for display.
 #[derive(Debug)]
@@ -40,7 +40,7 @@ pub fn get_log(root: &Path) -> Result<Vec<LogEntry>> {
             );
         }
 
-        let commit = load_commit(root, &current_hash)?;
+        let commit = read_verified_commit(root, &current_hash)?;
 
         // Peek at the first parent before we move current_hash.
         let next_hash = commit.parents.first().cloned();
@@ -105,21 +105,6 @@ fn print_entry(entry: &LogEntry) {
     println!();
 }
 
-fn load_commit(root: &Path, hash: &str) -> Result<Commit> {
-    let obj_path = object_path(root, hash)?;
-
-    if !obj_path.exists() {
-        bail!(
-            "Missing commit object: {} (expected at {:?})",
-            hash,
-            obj_path
-        );
-    }
-
-    let commit: Commit = serde_json::from_reader(std::fs::File::open(&obj_path)?)?;
-    Ok(commit)
-}
-
 fn format_timestamp(unix_secs: u64) -> String {
     match Local.timestamp_opt(unix_secs as i64, 0) {
         chrono::LocalResult::Single(dt) => {
@@ -133,9 +118,15 @@ fn format_timestamp(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objects::object_path;
+    use ed25519_dalek::SigningKey;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_key() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -150,12 +141,6 @@ mod tests {
         dir
     }
 
-    fn write_raw_commit(root: &Path, hash: &str, commit: &Commit) {
-        let p = object_path(root, hash).unwrap();
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, serde_json::to_vec(commit).unwrap()).unwrap();
-    }
-
     #[test]
     fn missing_branch_ref_returns_empty_history() {
         let root = make_repo("missing-ref");
@@ -165,52 +150,35 @@ mod tests {
     }
 
     #[test]
-    fn cyclic_commit_history_returns_corruption_error() {
-        let root = make_repo("cycle");
-        let a_hash = "1".repeat(64);
-        let b_hash = "2".repeat(64);
-        let commit_a = Commit {
-            tree: "0".repeat(64),
-            parents: vec![b_hash.clone()],
-            author: "tester".to_string(),
-            timestamp: 1,
-            message: "A".to_string(),
-        };
-        let commit_b = Commit {
-            tree: "0".repeat(64),
-            parents: vec![a_hash.clone()],
-            author: "tester".to_string(),
-            timestamp: 2,
-            message: "B".to_string(),
-        };
-        write_raw_commit(&root, &a_hash, &commit_a);
-        write_raw_commit(&root, &b_hash, &commit_b);
+    fn tampered_commit_history_returns_corruption_error() {
+        let root = make_repo("tamper");
+        let key = test_key();
+        let commit = Commit::create_signed("0".repeat(64), vec![], &key, 1, "A".into()).unwrap();
+        let hash = commit.store(&root).unwrap();
+        let path = object_path(&root, &hash).unwrap();
+        let mut tampered = commit;
+        tampered.message = "TAMPERED".into();
+        fs::write(path, serde_json::to_vec(&tampered).unwrap()).unwrap();
         fs::write(root.join(".protovcs/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(root.join(".protovcs/refs/heads/main"), &b_hash).unwrap();
+        fs::write(root.join(".protovcs/refs/heads/main"), &hash).unwrap();
 
         let err = get_log(&root).unwrap_err();
-        assert!(err.to_string().contains("cycle detected"));
+        assert!(
+            err.to_string().contains("Corrupt commit object")
+                || err.to_string().contains("signature"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn detached_head_returns_correct_history() {
         let root = make_repo("detached");
-        let c1 = Commit {
-            tree: "0".repeat(64),
-            parents: vec![],
-            author: "tester".to_string(),
-            timestamp: 1,
-            message: "first".to_string(),
-        };
+        let key = test_key();
+        let c1 = Commit::create_signed("0".repeat(64), vec![], &key, 1, "first".into()).unwrap();
         let h1 = c1.store(&root).unwrap();
-        let c2 = Commit {
-            tree: "0".repeat(64),
-            parents: vec![h1.clone()],
-            author: "tester".to_string(),
-            timestamp: 2,
-            message: "second".to_string(),
-        };
+        let c2 =
+            Commit::create_signed("0".repeat(64), vec![h1.clone()], &key, 2, "second".into()).unwrap();
         let h2 = c2.store(&root).unwrap();
         fs::write(root.join(".protovcs/HEAD"), &h2).unwrap();
 

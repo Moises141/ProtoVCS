@@ -72,16 +72,6 @@ impl TempNode {
         )
     }
 
-    fn run_output_text(&self, args: &[&str]) -> (bool, String) {
-        let out = self.run(args);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.success(), text)
-    }
-
     fn write(&self, rel: &str, contents: &[u8]) -> PathBuf {
         let full = self.path.join(rel);
         if let Some(parent) = full.parent() {
@@ -220,13 +210,22 @@ fn fetch_challenge(port: u16) -> String {
         .to_string()
 }
 
-fn build_signed_push_json(key: &SigningKey, filename: &str, content: &[u8]) -> String {
+fn push_signing_bytes(nonce_hex: &str, filename: &str, content_hash: &str) -> Vec<u8> {
+    format!("PROTOVCS:PUSH:v1|{nonce_hex}|{filename}|{content_hash}").into_bytes()
+}
+
+fn join_signing_bytes(nonce_hex: &str, pub_key: &str) -> Vec<u8> {
+    format!("PROTOVCS:JOIN:v1|{nonce_hex}|{pub_key}").into_bytes()
+}
+
+fn build_signed_push_json(port: u16, key: &SigningKey, filename: &str, content: &[u8]) -> String {
+    let nonce = fetch_challenge(port);
     let pub_key = hex::encode(key.verifying_key().to_bytes());
     let content_hash = hex::encode(Sha256::digest(content));
-    let mut to_sign = filename.as_bytes().to_vec();
-    to_sign.extend_from_slice(b"|");
-    to_sign.extend_from_slice(content_hash.as_bytes());
-    let sig_hex = hex::encode(key.sign(&to_sign).to_bytes());
+    let sig_hex = hex::encode(
+        key.sign(&push_signing_bytes(&nonce, filename, &content_hash))
+            .to_bytes(),
+    );
 
     serde_json::json!({
         "pub_key": pub_key,
@@ -234,6 +233,7 @@ fn build_signed_push_json(key: &SigningKey, filename: &str, content: &[u8]) -> S
         "content_hex": hex::encode(content),
         "sig_hex": sig_hex,
         "content_hash": content_hash,
+        "nonce_hex": nonce,
     })
     .to_string()
 }
@@ -294,7 +294,8 @@ fn authorized_push_succeeds_and_writes_file() {
     let push_out = peer.run_ok(&["push", file.to_str().unwrap(), &addr]);
     assert!(push_out.contains("File pushed successfully!"));
 
-    let received = host.path().join("received/payload.txt");
+    let peer_pub = peer.run_ok(&["whoami"]).trim().to_string();
+    let received = host.path().join("received").join(&peer_pub).join("payload.txt");
     assert!(received.exists(), "expected received file at {:?}", received);
     assert_eq!(fs::read(received).unwrap(), payload);
 }
@@ -335,9 +336,12 @@ fn push_forged_signature_rejected() {
     let attacker_key = SigningKey::from_bytes(&[99u8; 32]);
     let content = b"forged message";
     let content_hash = hex::encode(Sha256::digest(content));
-    let mut to_sign = b"forged.txt|".to_vec();
-    to_sign.extend_from_slice(content_hash.as_bytes());
-    let forged_sig = hex::encode(attacker_key.sign(&to_sign).to_bytes());
+    let nonce = fetch_challenge(server.port);
+    let forged_sig = hex::encode(
+        attacker_key
+            .sign(&push_signing_bytes(&nonce, "forged.txt", &content_hash))
+            .to_bytes(),
+    );
 
     let payload = serde_json::json!({
         "pub_key": hex::encode(peer_key.verifying_key().to_bytes()),
@@ -345,6 +349,7 @@ fn push_forged_signature_rejected() {
         "content_hex": hex::encode(content),
         "sig_hex": forged_sig,
         "content_hash": content_hash,
+        "nonce_hex": nonce,
     })
     .to_string();
 
@@ -364,7 +369,7 @@ fn push_path_traversal_does_not_escape_received_dir() {
     peer.run_ok(&["join", &addr]);
 
     let peer_key = peer.load_signing_key();
-    let payload = build_signed_push_json(&peer_key, "../../escaped.txt", b"escape attempt");
+    let payload = build_signed_push_json(server.port, &peer_key, "../../escaped.txt", b"escape attempt");
     let (_code, _body) = raw_http(server.port, "POST", "/push", Some(&payload)).unwrap();
 
     // Regardless of whether the server rejects or sanitizes, nothing may escape `received/`.
@@ -383,11 +388,12 @@ fn join_replay_nonce_rejected() {
     peer.run_ok(&["whoami"]); // ensure identity.key exists
     let peer_key = peer.load_signing_key();
     let nonce = fetch_challenge(server.port);
-    let sig_hex = hex::encode(peer_key.sign(nonce.as_bytes()).to_bytes());
+    let peer_pub = hex::encode(peer_key.verifying_key().to_bytes());
+    let sig_hex = hex::encode(peer_key.sign(&join_signing_bytes(&nonce, &peer_pub)).to_bytes());
 
     let join_json = serde_json::json!({
         "info": {
-            "pub_key": hex::encode(peer_key.verifying_key().to_bytes()),
+            "pub_key": peer_pub,
             "role": "Member",
             "address": "127.0.0.1",
             "permissions": {
@@ -405,7 +411,8 @@ fn join_replay_nonce_rejected() {
     assert_eq!(code1, 200, "first join failed: {}", body1);
     assert!(body1.contains("Accepted"), "unexpected first join body: {}", body1);
 
-    let (_code2, body2) = raw_http(server.port, "POST", "/join", Some(&join_json)).unwrap();
+    let (code2, body2) = raw_http(server.port, "POST", "/join", Some(&join_json)).unwrap();
+    assert_eq!(code2, 401, "replayed join must be unauthorized, got {}: {}", code2, body2);
     assert!(
         body2.contains("Invalid or reused handshake challenge"),
         "expected replay rejection, got: {}",
@@ -433,7 +440,7 @@ fn concurrent_authorized_pushes_succeed_without_corruption() {
                 let key = SigningKey::from_bytes(&key_bytes);
                 let name = format!("file_{}.txt", i);
                 let content = format!("concurrent-payload-{}", i).into_bytes();
-                let payload = build_signed_push_json(&key, &name, &content);
+                let payload = build_signed_push_json(port, &key, &name, &content);
                 let (code, body) = raw_http(port, "POST", "/push", Some(&payload)).unwrap();
                 assert_eq!(code, 200, "push {} failed: {}", i, body);
                 (name, content)
@@ -441,9 +448,16 @@ fn concurrent_authorized_pushes_succeed_without_corruption() {
         })
         .collect();
 
+    let peer_pub = hex::encode(peer_key.verifying_key().to_bytes());
     for h in handles {
         let (name, expected) = h.join().unwrap();
-        let actual = fs::read(host.path().join("received").join(&name)).unwrap();
+        let actual = fs::read(
+            host.path()
+                .join("received")
+                .join(&peer_pub)
+                .join(&name),
+        )
+        .unwrap();
         assert_eq!(actual, expected, "corrupted file {}", name);
     }
 }
@@ -488,9 +502,7 @@ fn member_cannot_modify_permissions_or_shutdown_host() {
         join_text
     );
 
-    // Note: checks response text because network.rs currently returns Result<String, String>
-    // (which Axum can serialize as HTTP 200 unless migrated to (StatusCode, String)).
-    let (_, perm_text) = member.run_output_text(&[
+    let perm_text = member.run_err(&[
         "permissions",
         "--allow-push",
         "true",
@@ -503,7 +515,7 @@ fn member_cannot_modify_permissions_or_shutdown_host() {
         perm_text
     );
 
-    let (_, shut_text) = member.run_output_text(&["shutdown", &addr]);
+    let shut_text = member.run_err(&["shutdown", &addr]);
     assert!(
         shut_text.contains("Only the Host"),
         "member must not shut down host, got: {}",
@@ -527,4 +539,100 @@ fn host_shutdown_stops_server_cleanly() {
         server.wait_exit(Duration::from_secs(5)),
         "expected server to exit after host shutdown"
     );
+}
+
+#[test]
+fn member_permissions_and_shutdown_return_http_403() {
+    let host = TempNode::new("http-403-host");
+    let member = TempNode::new("http-403-member");
+    let server = host.start_server();
+    let addr = server.addr();
+    member.run_ok(&["join", &addr]);
+
+    let member_key = member.load_signing_key();
+    let member_pub = hex::encode(member_key.verifying_key().to_bytes());
+    let nonce = fetch_challenge(server.port);
+    let perms = serde_json::json!({
+        "allow_read": false,
+        "allow_write": false,
+        "allow_remote_push": true
+    });
+    let perm_msg = format!(
+        "PROTOVCS:PERMISSIONS:v1|{nonce}|{member_pub}|false|false|true"
+    );
+    let perm_payload = serde_json::json!({
+        "requester": member_pub,
+        "permissions": perms,
+        "nonce_hex": nonce,
+        "sig_hex": hex::encode(member_key.sign(perm_msg.as_bytes()).to_bytes()),
+    })
+    .to_string();
+    let (perm_code, perm_body) = raw_http(server.port, "POST", "/permissions", Some(&perm_payload)).unwrap();
+    assert_eq!(perm_code, 403, "expected 403, got {perm_code}: {perm_body}");
+
+    let nonce = fetch_challenge(server.port);
+    let shut_msg = format!("PROTOVCS:SHUTDOWN:v1|{nonce}|{member_pub}");
+    let shut_payload = serde_json::json!({
+        "requester": member_pub,
+        "nonce_hex": nonce,
+        "sig_hex": hex::encode(member_key.sign(shut_msg.as_bytes()).to_bytes()),
+    })
+    .to_string();
+    let (shut_code, shut_body) = raw_http(server.port, "POST", "/shutdown", Some(&shut_payload)).unwrap();
+    assert_eq!(shut_code, 403, "expected 403, got {shut_code}: {shut_body}");
+}
+
+#[test]
+fn permissions_replay_is_rejected() {
+    let host = TempNode::new("perm-replay");
+    let server = host.start_server();
+    host.run_ok(&["whoami"]);
+    let host_key = host.load_signing_key();
+    let host_pub = hex::encode(host_key.verifying_key().to_bytes());
+    let nonce = fetch_challenge(server.port);
+    let perm_msg = format!("PROTOVCS:PERMISSIONS:v1|{nonce}|{host_pub}|false|false|true");
+    let payload = serde_json::json!({
+        "requester": host_pub,
+        "permissions": {
+            "allow_read": false,
+            "allow_write": false,
+            "allow_remote_push": true
+        },
+        "nonce_hex": nonce,
+        "sig_hex": hex::encode(host_key.sign(perm_msg.as_bytes()).to_bytes()),
+    })
+    .to_string();
+
+    let (code1, body1) = raw_http(server.port, "POST", "/permissions", Some(&payload)).unwrap();
+    assert_eq!(code1, 200, "first permissions update failed: {body1}");
+
+    let (code2, body2) = raw_http(server.port, "POST", "/permissions", Some(&payload)).unwrap();
+    assert_eq!(code2, 401, "replayed permissions must be unauthorized, got {code2}: {body2}");
+    assert!(
+        body2.contains("Invalid or reused handshake challenge"),
+        "expected replay rejection, got: {body2}"
+    );
+}
+
+#[test]
+fn permissions_cli_preserves_unspecified_server_flags() {
+    let host = TempNode::new("perm-merge");
+    let server = host.start_server();
+    let addr = server.addr();
+    let host_pub = host.run_ok(&["whoami"]).trim().to_string();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    host.run_ok(&["permissions", "--allow-read", "true", "--address", &addr]);
+
+    let (code, body) = raw_http(
+        server.port,
+        "GET",
+        &format!("/permissions?pub_key={host_pub}"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(code, 200, "permissions query failed: {body}");
+    let perms: serde_json::Value = serde_json::from_str(&body).expect("permissions JSON");
+    assert_eq!(perms["allow_remote_push"], true);
+    assert_eq!(perms["allow_read"], true);
 }
