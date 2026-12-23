@@ -1,13 +1,14 @@
 // src/log.rs
 use anyhow::{bail, Result};
 use chrono::{DateTime, Local, TimeZone};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
 
 use crate::objects::{read_verified_commit, resolve_head, Commit};
 
 /// A resolved commit record ready for display.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct LogEntry {
     pub hash: String,
     pub commit: Commit,
@@ -63,6 +64,12 @@ pub fn get_log(root: &Path) -> Result<Vec<LogEntry>> {
     Ok(entries)
 }
 
+/// Print commit history as pretty-printed JSON.
+pub fn print_log_json(entries: &[LogEntry]) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(entries)?);
+    Ok(())
+}
+
 /// Pretty-print the log to stdout in a git-like format.
 pub fn print_log(entries: &[LogEntry], oneline: bool) {
     if entries.is_empty() {
@@ -106,7 +113,10 @@ fn print_entry(entry: &LogEntry) {
 }
 
 fn format_timestamp(unix_secs: u64) -> String {
-    match Local.timestamp_opt(unix_secs as i64, 0) {
+    let Ok(secs) = i64::try_from(unix_secs) else {
+        return format!("<invalid timestamp: {}>", unix_secs);
+    };
+    match Local.timestamp_opt(secs, 0) {
         chrono::LocalResult::Single(dt) => {
             let dt: DateTime<Local> = dt;
             dt.format("%Y-%m-%d %H:%M:%S %z").to_string()
@@ -116,6 +126,7 @@ fn format_timestamp(unix_secs: u64) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::objects::object_path;
@@ -177,8 +188,8 @@ mod tests {
         let key = test_key();
         let c1 = Commit::create_signed("0".repeat(64), vec![], &key, 1, "first".into()).unwrap();
         let h1 = c1.store(&root).unwrap();
-        let c2 =
-            Commit::create_signed("0".repeat(64), vec![h1.clone()], &key, 2, "second".into()).unwrap();
+        let c2 = Commit::create_signed("0".repeat(64), vec![h1.clone()], &key, 2, "second".into())
+            .unwrap();
         let h2 = c2.store(&root).unwrap();
         fs::write(root.join(".protovcs/HEAD"), &h2).unwrap();
 
