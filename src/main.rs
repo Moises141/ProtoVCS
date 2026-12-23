@@ -1,148 +1,823 @@
-mod network;
-mod objects;
-mod status;
-mod log;
-
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Json, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Router,
+};
+use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-use sha2::{Sha256, Digest};
-use ed25519_dalek::Signer;
-use chrono::Utc;
-use walkdir::WalkDir;
 
-use objects::{
-    object_path, read_verified_commit, read_verified_tree, resolve_head, validate_branch_name,
-    Commit, Index, Tree,
-};
-use status::get_status;
+const CHALLENGE_EXPIRY_SECS: u64 = 60;
+const MAX_ACTIVE_CHALLENGES: usize = 10_000;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Parser)]
-#[command(name = "proto", about = "ProtoVCS - The Decentralized VCS")]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Permissions {
+    pub allow_read: bool,
+    pub allow_write: bool,
+    pub allow_remote_push: bool,
 }
 
-#[derive(Subcommand)]
-enum Commands {
-    Init,
-    Add { paths: Vec<PathBuf> },
-    Commit {
-        /// The commit message (can be multi-word)
-        #[arg(short = 'm', long = "message")]
-        message: String,
-    },
-    Status {
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Unstage file(s) from the index (restore index entry to HEAD)
-    Reset {
-        paths: Vec<PathBuf>,
-    },
-    /// Restore working-tree file(s) from the index (or HEAD if not staged)
-    Restore {
-        paths: Vec<PathBuf>,
-    },
-    /// List branches or create a new branch at HEAD
-    Branch {
-        name: Option<String>,
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Switch to an existing branch or commit (detached HEAD)
-    Checkout {
-        target: String,
-    },
-    Log {
-        /// Show a one-line summary per commit
-        #[arg(short = '1', long = "oneline")]
-        oneline: bool,
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Verify a commit's signature, tree hash, and referenced blobs
-    Verify {
-        /// Commit hash to verify (full 64-char SHA-256)
-        commit: String,
-    },
-    Serve {
-        #[arg(default_value = "3333")]
-        port: u16,
-        /// Address to bind. Defaults to localhost so the node is not exposed on all interfaces.
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: String,
-    },
-    Join { address: String },
-    Vote {
-        pub_key: String,
-        #[arg(default_value = "http://127.0.0.1:3333")]
-        address: String
-    },
-    Shutdown {
-        #[arg(default_value = "http://127.0.0.1:3333")]
-        address: String
-    },
-    Whoami,
-    Permissions {
-        #[arg(long)]
-        allow_push: Option<bool>,
-        #[arg(long)]
-        allow_read: Option<bool>,
-        #[arg(long)]
-        allow_write: Option<bool>,
-        #[arg(short, long, default_value = "http://127.0.0.1:3333")]
-        address: String,
-    },
-    Push {
-        file: PathBuf,
-        #[arg(default_value = "http://127.0.0.1:3333")]
-        address: String,
-        #[arg(long, hide = true, default_value_t = false)]
-        tamper: bool,
-    },
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum NodeRole {
+    Host,
+    Gate,
+    Member,
 }
 
-fn unique_tmp_path(dir: &Path, label: &str) -> PathBuf {
-    let pid = std::process::id();
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct NodeInfo {
+    pub pub_key: String,
+    pub role: NodeRole,
+    pub address: String,
+    #[serde(default)]
+    pub permissions: Permissions,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct JoinPayload {
+    pub info: NodeInfo,
+    pub sig_hex: String,
+    pub nonce_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PushPayload {
+    pub pub_key: String,
+    pub filename: String,
+    pub content_hex: String,
+    pub sig_hex: String,
+    pub content_hash: String,
+    pub nonce_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct VotePayload {
+    pub candidate: String,
+    pub voter: String,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ShutdownPayload {
+    pub requester: String,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PermissionsPayload {
+    pub requester: String,
+    pub permissions: Permissions,
+    pub nonce_hex: String,
+    pub sig_hex: String,
+}
+
+#[derive(Deserialize)]
+struct PermissionsQuery {
+    pub_key: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct HandlerError {
+    status: StatusCode,
+    message: String,
+}
+
+impl HandlerError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, message)
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl std::fmt::Display for HandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl IntoResponse for HandlerError {
+    fn into_response(self) -> axum::response::Response {
+        (self.status, self.message).into_response()
+    }
+}
+
+pub fn join_signing_bytes(nonce_hex: &str, pub_key: &str) -> Vec<u8> {
+    format!("PROTOVCS:JOIN:v1|{nonce_hex}|{pub_key}").into_bytes()
+}
+
+pub fn vote_signing_bytes(nonce_hex: &str, candidate: &str, voter: &str) -> Vec<u8> {
+    format!("PROTOVCS:VOTE:v1|{nonce_hex}|{candidate}|{voter}").into_bytes()
+}
+
+pub fn shutdown_signing_bytes(nonce_hex: &str, requester: &str) -> Vec<u8> {
+    format!("PROTOVCS:SHUTDOWN:v1|{nonce_hex}|{requester}").into_bytes()
+}
+
+pub fn permissions_signing_bytes(nonce_hex: &str, requester: &str, perms: &Permissions) -> Vec<u8> {
+    format!(
+        "PROTOVCS:PERMISSIONS:v1|{nonce_hex}|{requester}|{}|{}|{}",
+        perms.allow_read, perms.allow_write, perms.allow_remote_push
+    )
+    .into_bytes()
+}
+
+pub fn push_signing_bytes(nonce_hex: &str, filename: &str, content_hash: &str) -> Vec<u8> {
+    format!("PROTOVCS:PUSH:v1|{nonce_hex}|{filename}|{content_hash}").into_bytes()
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct NetworkRegistry {
+    pub nodes: HashMap<String, NodeInfo>,
+    pub votes: HashMap<String, HashSet<String>>,
+    #[serde(skip)]
+    pub challenges: HashMap<String, u64>,
+}
+
+impl NetworkRegistry {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join(".protovcs/registry.json");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let file = fs::File::open(&path)
+            .with_context(|| format!("Failed to open registry at {:?}", path))?;
+        serde_json::from_reader(file)
+            .with_context(|| format!("Corrupt registry JSON at {:?}", path))
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let path = root.join(".protovcs/registry.json");
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("registry path has no parent directory"))?;
+        fs::create_dir_all(dir)?;
+
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".registry.json.tmp-{}-{}",
+            std::process::id(),
+            seq
+        ));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Remove expired handshake challenges so memory stays bounded.
+    pub fn prune_expired_challenges(&mut self, now: u64) {
+        self.challenges.retain(|_, &mut expiry| expiry > now);
+    }
+}
+
+pub struct AppState {
+    pub root: PathBuf,
+    pub registry: RwLock<NetworkRegistry>,
+    pub shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    pub identity: SigningKey,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos();
-    dir.join(format!(".{}.tmp-{}-{}-{}", label, pid, nanos, seq))
+        .as_secs()
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn read_registry(state: &AppState) -> RwLockReadGuard<'_, NetworkRegistry> {
+    state
+        .registry
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_registry(state: &AppState) -> RwLockWriteGuard<'_, NetworkRegistry> {
+    state
+        .registry
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// --- Identity Management ---
+
+fn restrict_private_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        if let (Some(path_str), Ok(user)) = (path.to_str(), std::env::var("USERNAME")) {
+            let grant = format!("{user}:(R,W)");
+            let _ = std::process::Command::new("icacls")
+                .args([path_str, "/inheritance:r", "/grant:r", &grant])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+fn write_identity_key(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("Target path has no parent directory: {:?}", path))?;
+        .ok_or_else(|| anyhow::anyhow!("identity.key has no parent directory"))?;
     fs::create_dir_all(parent)?;
 
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = unique_tmp_path(parent, label);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".identity.key.tmp-{}-{}",
+        std::process::id(),
+        seq
+    ));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut tmp_file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        tmp_file.write_all(bytes)?;
-        tmp_file.sync_all()?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        if path.exists() {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+
+    restrict_private_file(path)?;
+    Ok(())
+}
+
+pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
+    let id_path = root.join(".protovcs/identity.key");
+
+    if id_path.exists() {
+        #[cfg(unix)]
+        restrict_private_file(&id_path)?;
+        let bytes = fs::read(&id_path)?;
+        let array: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
+        Ok(SigningKey::from_bytes(&array))
+    } else {
+        let mut rng = StdRng::from_entropy();
+        let signing_key = SigningKey::generate(&mut rng);
+        write_identity_key(&id_path, &signing_key.to_bytes())?;
+        let bytes = fs::read(&id_path)?;
+        let array: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid key length"))?;
+        Ok(SigningKey::from_bytes(&array))
+    }
+}
+
+// --- Handshake ---
+
+async fn handshake_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now = now_secs();
+    let mut nonce = [0u8; 32];
+    rand::thread_rng().fill(&mut nonce);
+    let nonce_hex = hex::encode(nonce);
+    let expiry = now + CHALLENGE_EXPIRY_SECS;
+
+    let mut registry = write_registry(&state);
+    registry.prune_expired_challenges(now);
+
+    if registry.challenges.len() >= MAX_ACTIVE_CHALLENGES {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many pending handshake challenges".to_string(),
+        );
+    }
+
+    registry.challenges.insert(nonce_hex.clone(), expiry);
+    (StatusCode::OK, format!("CHALLENGE:{}", nonce_hex))
+}
+
+fn peek_challenge(state: &AppState, nonce_hex: &str) -> Result<(), HandlerError> {
+    let registry = read_registry(state);
+    let now = now_secs();
+    match registry.challenges.get(nonce_hex) {
+        Some(expiry) if now > *expiry => {
+            Err(HandlerError::unauthorized("Handshake challenge expired"))
+        }
+        None => Err(HandlerError::unauthorized(
+            "Invalid or reused handshake challenge",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn consume_challenge(state: &AppState, nonce_hex: &str) -> Result<(), HandlerError> {
+    let mut registry = write_registry(state);
+    let now = now_secs();
+    let check = match registry.challenges.remove(nonce_hex) {
+        Some(expiry) if now > expiry => {
+            Err(HandlerError::unauthorized("Handshake challenge expired"))
+        }
+        None => Err(HandlerError::unauthorized(
+            "Invalid or reused handshake challenge",
+        )),
+        Some(_) => Ok(()),
+    };
+    registry.prune_expired_challenges(now);
+    check
+}
+
+fn verify_signed_nonce(
+    state: &AppState,
+    nonce_hex: &str,
+    pub_key: &str,
+    sig_hex: &str,
+    message: &[u8],
+) -> Result<(), HandlerError> {
+    peek_challenge(state, nonce_hex)?;
+    let verifying_key = decode_pubkey(pub_key).map_err(HandlerError::bad_request)?;
+    let signature = decode_signature(sig_hex).map_err(HandlerError::bad_request)?;
+    verifying_key
+        .verify(message, &signature)
+        .map_err(|_| HandlerError::unauthorized("Signature verification failed"))?;
+    consume_challenge(state, nonce_hex)
+}
+
+async fn join_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<JoinPayload>,
+) -> Result<String, HandlerError> {
+    // Verify the signature before consuming the nonce so a bad signature cannot burn a challenge.
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.info.pub_key,
+        &payload.sig_hex,
+        &join_signing_bytes(&payload.nonce_hex, &payload.info.pub_key),
+    )?;
+
+    // Update registry without trusting client-declared role/permissions or resetting existing nodes.
+    // Remote joiners are never promoted to Host.
+    let mut registry = write_registry(&state);
+    let msg = if let Some(existing) = registry.nodes.get_mut(&payload.info.pub_key) {
+        existing.address = payload.info.address;
+        "Already registered; address updated."
+    } else {
+        let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
+        if !host_exists {
+            return Err(HandlerError::internal(
+                "No Host registered; start the server with proto serve",
+            ));
+        }
+
+        let mut info = payload.info;
+        info.role = NodeRole::Member;
+        info.permissions = Permissions::default();
+        registry.nodes.insert(info.pub_key.clone(), info);
+        "Accepted: Joined as Member."
+    };
+
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+    Ok(msg.into())
+}
+
+// --- Vote ---
+
+async fn vote_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<VotePayload>,
+) -> Result<String, HandlerError> {
+    if payload.candidate == payload.voter {
+        return Err(HandlerError::bad_request("Cannot vote for yourself"));
+    }
+
+    // 1. Check voter and candidate exist (read lock)
+    {
+        let registry = read_registry(&state);
+
+        if !registry.nodes.contains_key(&payload.voter) {
+            return Err(HandlerError::forbidden(
+                "Voter is not a member of the network",
+            ));
+        }
+        if !registry.nodes.contains_key(&payload.candidate) {
+            return Err(HandlerError::forbidden(
+                "Candidate is not a member of the network",
+            ));
+        }
+    }
+
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.voter,
+        &payload.sig_hex,
+        &vote_signing_bytes(&payload.nonce_hex, &payload.candidate, &payload.voter),
+    )?;
+
+    // 2. Record vote (write lock)
+    let mut registry = write_registry(&state);
+    let votes = registry.votes.entry(payload.candidate.clone()).or_default();
+    votes.insert(payload.voter);
+
+    let vote_count = votes.len();
+    let mut promoted = false;
+
+    if vote_count > 1 {
+        if let Some(node) = registry.nodes.get_mut(&payload.candidate) {
+            if node.role == NodeRole::Member {
+                node.role = NodeRole::Gate;
+                promoted = true;
+            }
+        }
+    }
+
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+    if promoted {
+        Ok(format!(
+            "Vote recorded. Node promoted to Gate ({} votes)",
+            vote_count
+        ))
+    } else {
+        Ok(format!("Vote recorded. Total votes: {}", vote_count))
+    }
+}
+
+// --- Shutdown ---
+
+async fn shutdown_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ShutdownPayload>,
+) -> Result<String, HandlerError> {
+    // 1. Check role (read lock)
+    {
+        let registry = read_registry(&state);
+        let node = registry
+            .nodes
+            .get(&payload.requester)
+            .ok_or_else(|| HandlerError::not_found("Requester not found"))?;
+
+        if node.role != NodeRole::Host {
+            return Err(HandlerError::forbidden(
+                "Only the Host can shut down the server",
+            ));
+        }
+    }
+
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.requester,
+        &payload.sig_hex,
+        &shutdown_signing_bytes(&payload.nonce_hex, &payload.requester),
+    )?;
+
+    // 3. Send shutdown
+    let _ = state.shutdown_tx.send(());
+    Ok("Server shutting down in 5 seconds...".into())
+}
+
+// --- Permissions ---
+
+async fn get_permissions_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PermissionsQuery>,
+) -> Result<Json<Permissions>, HandlerError> {
+    let pub_key = query
+        .pub_key
+        .unwrap_or_else(|| hex::encode(state.identity.verifying_key().to_bytes()));
+    let registry = read_registry(&state);
+    let node = registry
+        .nodes
+        .get(&pub_key)
+        .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
+    Ok(Json(node.permissions.clone()))
+}
+
+async fn permissions_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PermissionsPayload>,
+) -> Result<String, HandlerError> {
+    let local_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
+
+    // 1. Check authorization: only the Host or the local server identity may update permissions.
+    {
+        let registry = read_registry(&state);
+        let node = registry
+            .nodes
+            .get(&payload.requester)
+            .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
+
+        if node.role != NodeRole::Host && payload.requester != local_pub_key {
+            return Err(HandlerError::forbidden(
+                "Only the Host or local node can update permissions",
+            ));
+        }
+    }
+
+    verify_signed_nonce(
+        &state,
+        &payload.nonce_hex,
+        &payload.requester,
+        &payload.sig_hex,
+        &permissions_signing_bytes(&payload.nonce_hex, &payload.requester, &payload.permissions),
+    )?;
+
+    // 3. Update permissions (write lock)
+    let mut registry = write_registry(&state);
+    let node = registry
+        .nodes
+        .get_mut(&payload.requester)
+        .ok_or_else(|| HandlerError::not_found("Node not found in registry"))?;
+
+    node.permissions = payload.permissions;
+    registry
+        .save(&state.root)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+    Ok("Permissions updated.".into())
+}
+
+// --- Push ---
+
+
+async fn push_binary_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<String, HandlerError> {
+    const MAX_BODY: usize = 16 * 1024 * 1024;
+    if body.len() > MAX_BODY {
+        return Err(HandlerError::bad_request("payload too large"));
+    }
+
+    let pub_key = required_header(&headers, "x-protovcs-pubkey")?;
+    let filename = required_header(&headers, "x-protovcs-filename")?;
+    let content_hash = required_header(&headers, "x-protovcs-content-hash")?;
+    let nonce_hex = required_header(&headers, "x-protovcs-nonce")?;
+    let sig_hex = required_header(&headers, "x-protovcs-signature")?;
+
+    // Verify hash against raw body first
+    let actual = hex::encode(Sha256::digest(&body));
+    if actual != content_hash {
+        return Err(HandlerError::bad_request("content-hash mismatch"));
+    }
+
+    // Verify signature over the domain-separated string (same as before)
+    verify_signed_nonce(
+        &state,
+        nonce_hex,
+        pub_key,
+        sig_hex,
+        &push_signing_bytes(nonce_hex, filename, content_hash),
+    )?;
+
+    // Sanitize after signature verification
+    let safe_name = sanitize_filename(filename)
+        .map_err(|e| HandlerError::bad_request(e.to_string()))?;
+
+    // Write atomically under received/<pubkey>/
+    let dest_dir = state.root.join("received").join(pub_key);
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+    let dest = dest_dir.join(&safe_name);
+    write_file_atomic(&dest, &body)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+
+    Ok(format!("Received {}", safe_name))
+}
+
+fn required_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Result<&'a str, HandlerError> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| HandlerError::bad_request(format!("missing or invalid header: {}", name)))
+}
+
+async fn push_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PushPayload>,
+) -> impl IntoResponse {
+    // 1. Check permissions (read lock)
+    {
+        let registry = read_registry(&state);
+        let my_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
+
+        let my_node = match registry.nodes.get(&my_pub_key) {
+            Some(n) => n,
+            None => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Receiver not in registry",
+                )
+            }
+        };
+
+        if !my_node.permissions.allow_remote_push {
+            return error_response(StatusCode::FORBIDDEN, "Remote push not allowed");
+        }
+
+        if !registry.nodes.contains_key(&payload.pub_key) {
+            return error_response(StatusCode::FORBIDDEN, "Sender not registered");
+        }
+    }
+
+    if let Err(err) = peek_challenge(&state, &payload.nonce_hex) {
+        return err.into_response();
+    }
+
+    // 2. Verify signature (no lock)
+    let verifying_key = match decode_pubkey(&payload.pub_key) {
+        Ok(vk) => vk,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+    };
+
+    let signature = match decode_signature(&payload.sig_hex) {
+        Ok(sig) => sig,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+    };
+
+    if verifying_key
+        .verify(
+            &push_signing_bytes(&payload.nonce_hex, &payload.filename, &payload.content_hash),
+            &signature,
+        )
+        .is_err()
+    {
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid signature");
+    }
+
+    if let Err(err) = consume_challenge(&state, &payload.nonce_hex) {
+        return err.into_response();
+    }
+
+    // 3. Verify content and save (no lock)
+    let content = match hex::decode(&payload.content_hex) {
+        Ok(c) => c,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Invalid content hex: {}", e),
+            )
+        }
+    };
+
+    let actual_hash = hex::encode(Sha256::digest(&content));
+    if actual_hash != payload.content_hash {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Content hash mismatch - possible tampering",
+        );
+    }
+
+    if payload.pub_key.len() != 64 || !payload.pub_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid sender public key");
+    }
+
+    let safe_name = sanitize_filename(&payload.filename);
+    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid filename");
+    }
+
+    // Isolate each sender so sanitized names cannot overwrite another peer's files.
+    let recv_dir = state
+        .root
+        .join("received")
+        .join(payload.pub_key.to_ascii_lowercase());
+    if let Err(e) = fs::create_dir_all(&recv_dir) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to create dir: {}", e),
+        );
+    }
+
+    let target = recv_dir.join(&safe_name);
+
+    if let Err(e) = write_file_atomic(&target, &content) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Failed to write file: {}", e),
+        );
+    }
+
+    let short_key = &payload.pub_key[..16.min(payload.pub_key.len())];
+    let msg = format!("File received: {} (from {})", payload.filename, short_key);
+
+    (StatusCode::OK, msg).into_response()
+}
+
+// --- Helper functions ---
+
+fn error_response(status: StatusCode, msg: &str) -> axum::response::Response {
+    (status, msg.to_string()).into_response()
+}
+
+fn decode_pubkey(pub_key: &str) -> Result<VerifyingKey, String> {
+    let bytes = hex::decode(pub_key).map_err(|_| "Invalid pubkey hex".to_string())?;
+    let array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "Pubkey must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&array).map_err(|_| "Invalid Ed25519 public key".to_string())
+}
+
+fn decode_signature(sig_hex: &str) -> Result<Signature, String> {
+    let bytes = hex::decode(sig_hex).map_err(|_| "Invalid signature hex".to_string())?;
+    let array: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| "Signature must be 64 bytes".to_string())?;
+    Ok(Signature::from_bytes(&array))
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("target path has no parent directory"))?;
+    fs::create_dir_all(dir)?;
+
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = dir.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
         Ok(())
     })();
 
@@ -158,1327 +833,482 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Validate a repository-relative path stored in a tree/index.
-/// Rejects absolute paths, parent traversal (`..`), `.`, backslashes, NUL bytes, and `.protovcs`.
-fn validate_rel_path(rel: &str) -> Result<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
-        anyhow::bail!("Invalid repository path: {:?}", rel);
-    }
+fn sanitize_filename(filename: &str) -> String {
+    let cleaned: String = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| "unnamed_file".to_string());
 
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        anyhow::bail!("Absolute path not allowed in repository tree: {:?}", rel);
-    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
 
-    let mut clean = PathBuf::new();
-    let mut first = true;
-    for comp in p.components() {
-        match comp {
-            Component::Normal(part) => {
-                if first && part == ".protovcs" {
-                    anyhow::bail!("Path inside .protovcs is not allowed: {:?}", rel);
-                }
-                first = false;
-                clean.push(part);
-            }
-            _ => anyhow::bail!("Unsafe path component in repository path: {:?}", rel),
-        }
-    }
-
-    if clean.as_os_str().is_empty() {
-        anyhow::bail!("Empty repository path is not allowed");
-    }
-    Ok(clean)
-}
-
-/// Validate that `rel` is a safe repo-relative path and that none of its existing
-/// components (parents or target) are symlinks or resolve outside `root`.
-fn safe_repo_path(root: &Path, rel: &str) -> Result<PathBuf> {
-    let clean_rel = validate_rel_path(rel)?;
-    let canonical_root = clean_path(fs::canonicalize(root)?);
-
-    let mut cur = canonical_root.clone();
-    for comp in clean_rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    anyhow::bail!("Refusing to traverse or overwrite symlink: {:?}", cur);
-                }
-                let resolved = clean_path(fs::canonicalize(&cur)?);
-                if !resolved.starts_with(&canonical_root) {
-                    anyhow::bail!("Path escapes repository root: {:?}", rel);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Remaining components do not exist yet; parent chain is already validated.
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    Ok(canonical_root.join(clean_rel))
-}
-
-/// Verify that a stored object exists and its contents match its SHA-256 hash.
-fn read_verified_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
-    let blob_path = object_path(root, hash)?;
-    if !blob_path.exists() {
-        anyhow::bail!("Missing blob object {}", hash);
-    }
-    let bytes = fs::read(&blob_path)
-        .with_context(|| format!("Failed to read blob object {}", hash))?;
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if actual != hash.to_ascii_lowercase() {
-        anyhow::bail!(
-            "Corrupt blob object {}: expected SHA-256 {}, got {}",
-            hash,
-            hash,
-            actual
-        );
-    }
-    Ok(bytes)
-}
-
-/// Read source file once, hash those exact bytes, verify any existing object, and store atomically.
-fn store_blob(root: &Path, src: &Path) -> Result<String> {
-    let bytes = fs::read(src)
-        .with_context(|| format!("Failed to read file for staging: {:?}", src))?;
-    let hash = hex::encode(Sha256::digest(&bytes));
-    let obj_path = object_path(root, &hash)?;
-
-    if obj_path.exists() {
-        let existing = fs::read(&obj_path)?;
-        let existing_hash = hex::encode(Sha256::digest(&existing));
-        if existing_hash != hash {
-            anyhow::bail!(
-                "Corrupt existing object {}: content hash mismatch (got {})",
-                hash,
-                existing_hash
-            );
-        }
-        return Ok(hash);
-    }
-
-    let obj_dir = obj_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Object path has no parent directory: {:?}", obj_path))?;
-    fs::create_dir_all(obj_dir)?;
-
-    let tmp_path = unique_tmp_path(obj_dir, &hash);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut tmp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        tmp_file.write_all(&bytes)?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, &obj_path) {
-        let _ = fs::remove_file(&tmp_path);
-        if obj_path.exists() {
-            let existing = fs::read(&obj_path)?;
-            let existing_hash = hex::encode(Sha256::digest(&existing));
-            if existing_hash == hash {
-                return Ok(hash);
-            }
-            anyhow::bail!(
-                "Corrupt object {} after concurrent write (got {})",
-                hash,
-                existing_hash
-            );
-        }
-        return Err(err.into());
-    }
-    Ok(hash)
-}
-
-async fn check_http_response(resp: reqwest::Response, label: &str) -> Result<String> {
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        anyhow::bail!("{} failed (HTTP {}): {}", label, status, body);
-    }
-    Ok(body)
-}
-
-async fn fetch_challenge(client: &reqwest::Client, address: &str) -> Result<String> {
-    let challenge_resp = check_http_response(
-        client.get(format!("{}/handshake", address)).send().await?,
-        "Handshake",
-    )
-    .await?;
-
-    if !challenge_resp.starts_with("CHALLENGE:") {
-        anyhow::bail!("Invalid handshake response from host");
-    }
-
-    let nonce_hex = challenge_resp["CHALLENGE:".len()..].trim().to_string();
-    let nonce_bytes = hex::decode(&nonce_hex)
-        .map_err(|_| anyhow::anyhow!("Invalid nonce hex from host"))?;
-    if nonce_bytes.len() != 32 {
-        anyhow::bail!("Handshake nonce must be 32 bytes");
-    }
-    Ok(nonce_hex)
-}
-
-fn cmd_commit(message: String) -> Result<()> {
-    let root = find_repo_root()?;
-    let index_path = root.join(".protovcs/index");
-
-    if !index_path.exists() {
-        anyhow::bail!("No index found - run 'proto add' first");
-    }
-
-    let index: Index = serde_json::from_reader(fs::File::open(&index_path)?)?;
-
-    // Build and compare tree against HEAD before committing
-    let tree = Tree::from_index(index);
-    if tree.is_empty() {
-        anyhow::bail!("No changes to commit");
-    }
-    let head_tree = load_head_tree(&root)?;
-    if tree.entries == head_tree {
-        anyhow::bail!("No changes to commit");
-    }
-
-    let tree_hash = tree.hash()?;
-    tree.store(&root)?;
-    println!("Created tree {}", tree_hash);
-
-    // Get identity and sign the commit payload
-    let id = network::get_or_create_identity(&root)?;
-    let timestamp = Utc::now().timestamp() as u64;
-
-    // Resolve current HEAD (parent commit + active branch, if any)
-    let (parent_opt, branch_opt) = resolve_head(&root)?;
-    let parents: Vec<String> = parent_opt.into_iter().collect();
-
-    // Create and store commit
-    let commit = Commit::create_signed(tree_hash, parents, &id, timestamp, message.clone())?;
-
-    let commit_hash = commit.store(&root)?;
-    println!("Created commit {}", commit_hash);
-
-    // Update the active branch ref or detached HEAD without clobbering other branches
-    let head_path = root.join(".protovcs/HEAD");
-    match branch_opt {
-        Some(branch) => {
-            let ref_path = root.join(".protovcs/refs/heads").join(&branch);
-            write_file_atomic(&ref_path, commit_hash.as_bytes())?;
-            let head_val = format!("ref: refs/heads/{}\n", branch);
-            write_file_atomic(&head_path, head_val.as_bytes())?;
-        }
-        None if head_path.exists() => {
-            write_file_atomic(&head_path, format!("{}\n", commit_hash).as_bytes())?;
-        }
-        None => {
-            let main_ref = root.join(".protovcs/refs/heads/main");
-            write_file_atomic(&main_ref, commit_hash.as_bytes())?;
-            write_file_atomic(&head_path, b"ref: refs/heads/main\n")?;
-        }
-    }
-
-    // Keep .protovcs/index intact so `proto status` reports a clean working tree.
-    let short_hash = commit_hash.get(..8).unwrap_or(&commit_hash);
-    println!("[{}] {}", short_hash, message);
-    Ok(())
-}
-
-
-fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
-    let commit = read_verified_commit(root, commit_hash)
-        .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
-
-    // Signature already verified by read_verified_commit
-    println!("Signature valid for author {}", commit.author);
-
-    // Verify tree hash
-    let tree = read_verified_tree(root, &commit.tree)
-        .with_context(|| format!("Failed to load or verify tree {}", commit.tree))?;
-    println!("Tree {} verified", commit.tree);
-
-    // Verify every blob referenced by the tree
-    for (path, blob_hash) in &tree.entries {
-        let _bytes = read_verified_blob(root, blob_hash)
-            .with_context(|| format!("Failed to verify blob {} for path {}", blob_hash, path))?;
-        println!("  blob {} ({}) ok", blob_hash, path);
-    }
-
-    println!("Commit {} is valid.", commit_hash);
-    Ok(())
-}
-
-fn clean_path(path: PathBuf) -> PathBuf {
-    let path_str = path.to_string_lossy();
-    if path_str.starts_with(r"\\?\") {
-        PathBuf::from(&path_str[4..])
+    if is_reserved {
+        format!("_{}", cleaned)
     } else {
-        path
+        cleaned
     }
 }
 
-fn find_repo_root() -> Result<PathBuf> {
-    let mut curr = std::env::current_dir()?;
-    loop {
-        if curr.join(".protovcs").is_dir() {
-            return Ok(clean_path(fs::canonicalize(&curr)?));
-        }
-        if !curr.pop() {
-            anyhow::bail!("fatal: Not a protovcs repository (or any parent directory)");
-        }
-    }
-}
+// --- Server startup ---
 
-fn normalize_rel_path(root: &Path, input: &Path) -> Result<String> {
-    let canonical_root = clean_path(fs::canonicalize(root)?);
-    let abs = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(input)
-    };
+pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
+    let mut registry = NetworkRegistry::load(&root)?;
+    let id = get_or_create_identity(&root)?;
+    let pub_key = hex::encode(id.verifying_key().to_bytes());
 
-    // Resolve the path relative to `root` without silently accepting symlink escapes.
-    let rel = if abs.exists() {
-        let meta = fs::symlink_metadata(&abs)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("Refusing symlink path: {:?}", input);
-        }
-        let canonical = clean_path(fs::canonicalize(&abs)?);
-        canonical
-            .strip_prefix(&canonical_root)
-            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?
-            .to_string_lossy()
-            .replace('\\', "/")
-    } else {
-        let stripped = abs
-            .strip_prefix(&canonical_root)
-            .or_else(|_| abs.strip_prefix(root))
-            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?;
-        let s = stripped.to_string_lossy().replace('\\', "/");
-        let _ = safe_repo_path(&canonical_root, &s)?;
-        s
-    };
-
-    validate_rel_path(&rel)?;
-    Ok(rel)
-}
-
-fn load_index(root: &Path) -> Result<Index> {
-    let index_path = root.join(".protovcs/index");
-    if !index_path.exists() {
-        return Ok(Index::default());
-    }
-    Ok(serde_json::from_reader(fs::File::open(index_path)?)?)
-}
-
-fn save_index(root: &Path, index: &Index) -> Result<()> {
-    let encoded = serde_json::to_vec_pretty(index)?;
-    write_file_atomic(&root.join(".protovcs/index"), &encoded)
-}
-
-fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &mut Index) -> Result<String> {
-    if file.starts_with(protovcs_dir) {
-        anyhow::bail!("Refusing to stage file inside .protovcs: {:?}", file);
-    }
-    let meta = fs::symlink_metadata(file)?;
-    if meta.file_type().is_symlink() {
-        anyhow::bail!("Refusing to stage symlink: {:?}", file);
-    }
-    let rel_path = file
-        .strip_prefix(root)?
-        .to_string_lossy()
-        .replace('\\', "/");
-    validate_rel_path(&rel_path)?;
-    let hash = store_blob(root, file)?;
-    index.entries.insert(rel_path.clone(), hash);
-    Ok(rel_path)
-}
-
-fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
-    let canonical_root = clean_path(fs::canonicalize(root)?);
-    let protovcs_dir = canonical_root.join(".protovcs");
-    let mut index = load_index(&canonical_root)?;
-
-    for path in paths {
-        let abs_path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
+    let host_exists = registry.nodes.values().any(|n| n.role == NodeRole::Host);
+    if !registry.nodes.contains_key(&pub_key) {
+        let my_info = NodeInfo {
+            pub_key: pub_key.clone(),
+            role: if host_exists {
+                NodeRole::Member
+            } else {
+                NodeRole::Host
+            },
+            address: format!("{}:{}", bind, port),
+            permissions: Permissions::default(),
         };
-
-        let meta = fs::symlink_metadata(&abs_path)
-            .with_context(|| format!("Could not find path: {:?}", abs_path))?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("Refusing to add symlink: {:?}", abs_path);
+        registry.nodes.insert(pub_key.clone(), my_info);
+        registry.save(&root)?;
+    } else if !host_exists {
+        if let Some(local) = registry.nodes.get_mut(&pub_key) {
+            local.role = NodeRole::Host;
+            local.address = format!("{}:{}", bind, port);
         }
-
-        let canonical = clean_path(
-            fs::canonicalize(&abs_path)
-                .with_context(|| format!("Could not find path: {:?}", abs_path))?,
-        );
-
-        if canonical == protovcs_dir || canonical.starts_with(&protovcs_dir) {
-            continue;
-        }
-        if !canonical.starts_with(&canonical_root) {
-            anyhow::bail!("Path {:?} is outside repository {:?}", abs_path, canonical_root);
-        }
-
-        if canonical.is_dir() {
-            let dir_rel = if canonical == canonical_root {
-                String::new()
-            } else {
-                canonical
-                    .strip_prefix(&canonical_root)?
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            };
-
-            let mut seen = HashSet::new();
-            for entry_res in WalkDir::new(&canonical)
-                .into_iter()
-                .filter_entry(|e| e.path() != protovcs_dir)
-            {
-                let entry = entry_res.with_context(|| {
-                    format!("Failed while traversing directory {:?}", canonical)
-                })?;
-                if entry.file_type().is_symlink() {
-                    anyhow::bail!("Refusing to traverse symlink: {:?}", entry.path());
-                }
-                if entry.file_type().is_file() {
-                    let rel = stage_file(&canonical_root, &protovcs_dir, entry.path(), &mut index)?;
-                    seen.insert(rel);
-                }
-            }
-
-            // Stage deletions for tracked entries under this directory that no longer exist on disk.
-            let prefix = if dir_rel.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", dir_rel)
-            };
-            index.entries.retain(|k, _| {
-                if prefix.is_empty() || k.starts_with(&prefix) {
-                    seen.contains(k)
-                } else {
-                    true
-                }
-            });
-        } else if canonical.is_file() {
-            stage_file(&canonical_root, &protovcs_dir, &canonical, &mut index)?;
-        }
+        registry.save(&root)?;
     }
 
-    save_index(&canonical_root, &index)?;
-    Ok(())
-}
+    let (tx, mut rx) = tokio::sync::broadcast::channel(1);
 
-fn cmd_add(paths: Vec<PathBuf>) -> Result<()> {
-    let root = find_repo_root()?;
-    cmd_add_in_repo(&root, paths)?;
-    println!("Staged changes.");
-    Ok(())
-}
+    let shared_state = Arc::new(AppState {
+        root: root.clone(),
+        registry: RwLock::new(registry),
+        shutdown_tx: tx,
+        identity: id,
+    });
 
-fn load_tree_entries(root: &Path, commit_hash: &str) -> Result<HashMap<String, String>> {
-    let commit = read_verified_commit(root, commit_hash)?;
-    let tree = read_verified_tree(root, &commit.tree)?;
-
-    for (rel_path, blob_hash) in &tree.entries {
-        validate_rel_path(rel_path)?;
-        let _ = object_path(root, blob_hash)?;
-    }
-    Ok(tree.entries)
-}
-
-fn load_head_tree(root: &Path) -> Result<HashMap<String, String>> {
-    let (Some(commit_hash), _) = resolve_head(root)? else {
-        return Ok(HashMap::new());
-    };
-    load_tree_entries(root, &commit_hash)
-}
-
-fn prune_empty_parents(root: &Path, start: &Path) {
-    let mut cur = start.parent();
-    while let Some(dir) = cur {
-        if dir == root {
-            break;
-        }
-        match fs::remove_dir(dir) {
-            Ok(()) => cur = dir.parent(),
-            Err(_) => break,
-        }
-    }
-}
-
-fn cmd_reset_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
-    if paths.is_empty() {
-        anyhow::bail!("Specify at least one path to reset");
-    }
-    let head_tree = load_head_tree(root)?;
-    let mut index = load_index(root)?;
-
-    for path in paths {
-        let rel = normalize_rel_path(root, &path)?;
-        if let Some(head_hash) = head_tree.get(&rel) {
-            index.entries.insert(rel.clone(), head_hash.clone());
-        } else {
-            index.entries.remove(&rel);
-        }
-        println!("Unstaged: {}", rel);
-    }
-
-    save_index(root, &index)?;
-    Ok(())
-}
-
-fn cmd_restore_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
-    if paths.is_empty() {
-        anyhow::bail!("Specify at least one path to restore");
-    }
-    let head_tree = load_head_tree(root)?;
-    let index = load_index(root)?;
-
-    for path in paths {
-        let rel = normalize_rel_path(root, &path)?;
-        let target_path = safe_repo_path(root, &rel)?;
-        let hash = index
-            .entries
-            .get(&rel)
-            .or_else(|| head_tree.get(&rel))
-            .ok_or_else(|| anyhow::anyhow!("Path not tracked in index or HEAD: {}", rel))?;
-
-        let bytes = read_verified_blob(root, hash)?;
-        write_file_atomic(&target_path, &bytes)?;
-        println!("Restored: {}", rel);
-    }
-    Ok(())
-}
-
-fn cmd_branch_in_repo(root: &Path, name: Option<String>, json: bool) -> Result<()> {
-    let heads_dir = root.join(".protovcs/refs/heads");
-    fs::create_dir_all(&heads_dir)?;
-    let (head_hash, current_branch) = resolve_head(root)?;
-
-    match name {
-        None => {
-            let mut branches = Vec::new();
-            for entry_res in fs::read_dir(&heads_dir)? {
-                let entry = entry_res?;
-                if entry.file_type()?.is_file() {
-                    if let Some(b) = entry.file_name().to_str() {
-                        branches.push(b.to_string());
-                    }
-                }
-            }
-            branches.sort();
-            if json {
-                let current = current_branch.clone();
-                let detached = current.is_none();
-                let payload = serde_json::json!({
-                    "current": current,
-                    "detached": detached,
-                    "branches": branches
-                });
-                println!("{}", serde_json::to_string(&payload)?);
-                return Ok(());
-            }
-            if branches.is_empty() {
-                println!("No branches yet.");
-                return Ok(());
-            }
-            for b in branches {
-                if current_branch.as_deref() == Some(b.as_str()) {
-                    println!("* {}", b);
-                } else {
-                    println!("  {}", b);
-                }
-            }
-            Ok(())
-        }
-        Some(branch_name) => {
-            validate_branch_name(&branch_name)?;
-            let commit_hash = head_hash
-                .ok_or_else(|| anyhow::anyhow!("Cannot create branch: HEAD has no commits yet"))?;
-            let _ = object_path(root, &commit_hash)?;
-            let ref_path = heads_dir.join(&branch_name);
-            if ref_path.exists() {
-                anyhow::bail!("Branch already exists: {}", branch_name);
-            }
-            write_file_atomic(&ref_path, commit_hash.as_bytes())?;
-            println!(
-                "Created branch '{}' at {}",
-                branch_name,
-                commit_hash.get(..8).unwrap_or(&commit_hash)
-            );
-            Ok(())
-        }
-    }
-}
-
-fn paths_conflict_file_dir(a: &str, b: &str) -> bool {
-    a == b || b.starts_with(&format!("{}/", a)) || a.starts_with(&format!("{}/", b))
-}
-
-fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
-    let canonical_root = clean_path(fs::canonicalize(root)?);
-    let st = get_status(&canonical_root)?;
-    if !st.staged.is_empty() || !st.unstaged.is_empty() {
-        anyhow::bail!(
-            "Working tree or index has uncommitted changes. Commit or restore them before checkout."
-        );
-    }
-
-    // 1. Resolve target branch or detached commit and validate its hash format.
-    let ref_path = canonical_root.join(".protovcs/refs/heads").join(target);
-    let (target_commit, new_head, label) = if ref_path.exists() && validate_branch_name(target).is_ok() {
-        let hash = fs::read_to_string(&ref_path)?.trim().to_string();
-        if hash.is_empty() {
-            anyhow::bail!("Branch '{}' has no commits", target);
-        }
-        let _ = object_path(&canonical_root, &hash)
-            .with_context(|| format!("Corrupt branch reference '{}': invalid hash '{}'", target, hash))?;
-        (
-            hash,
-            format!("ref: refs/heads/{}\n", target),
-            format!("Switched to branch '{}'", target),
+    let app = Router::new()
+        .route("/handshake", get(handshake_handler))
+        .route("/join", post(join_handler))
+        .route("/vote", post(vote_handler))
+        .route("/shutdown", post(shutdown_handler))
+        .route(
+            "/permissions",
+            get(get_permissions_handler).post(permissions_handler),
         )
-    } else if object_path(&canonical_root, target)
-        .map(|p| p.exists())
-        .unwrap_or(false)
-    {
-        let short = target.get(..8).unwrap_or(target);
-        (
-            target.to_string(),
-            format!("{}\n", target),
-            format!("HEAD is now detached at {}", short),
-        )
-    } else {
-        anyhow::bail!("Unknown branch or commit: {}", target);
-    };
+        .route("/push", post(push_binary_handler))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(shared_state);
 
-    // 2. Load & validate old tree and target tree (all paths & hash formats).
-    let old_tree = load_head_tree(&canonical_root)?;
-    let target_tree = load_tree_entries(&canonical_root, &target_commit)?;
+    let addr = format!("{}:{}", bind, port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    println!("ProtoVCS Node online at {}", addr);
 
-    // 3. Detect untracked-file collisions (including file/directory conflicts).
-    for untracked in &st.untracked {
-        for target_rel in target_tree.keys() {
-            if paths_conflict_file_dir(untracked, target_rel) {
-                anyhow::bail!(
-                    "Checkout aborted: untracked file '{}' would be overwritten by '{}'",
-                    untracked,
-                    target_rel
-                );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = rx.recv() => println!("Remote shutdown signal received."),
+                _ = tokio::signal::ctrl_c() => println!("Ctrl+C received."),
             }
-        }
-    }
-
-    // 4. Validate every filesystem path (no traversal, no symlinks) and pre-read + verify all target blobs.
-    let mut old_paths = Vec::new();
-    for old_rel in old_tree.keys() {
-        if !target_tree.contains_key(old_rel) {
-            let full = safe_repo_path(&canonical_root, old_rel)?;
-            old_paths.push(full);
-        }
-    }
-
-    let mut prepared_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(target_tree.len());
-    for (rel_path, hash) in &target_tree {
-        let dest = safe_repo_path(&canonical_root, rel_path)?;
-        if dest.is_dir() {
-            // Only allowed if every file underneath belongs to old_tree (checked via untracked above).
-            let has_untracked_inside = st
-                .untracked
-                .iter()
-                .any(|u| u.starts_with(&format!("{}/", rel_path)));
-            if has_untracked_inside {
-                anyhow::bail!(
-                    "Checkout aborted: directory '{}' contains untracked files",
-                    rel_path
-                );
-            }
-        }
-        let bytes = read_verified_blob(&canonical_root, hash)?;
-        prepared_writes.push((dest, bytes));
-    }
-
-    // 5. Snapshot files, directories, index, and HEAD so a failed checkout can be rolled back.
-    enum PathBackup {
-        File(PathBuf, Vec<u8>),
-        Missing(PathBuf),
-        Directory(PathBuf),
-    }
-
-    let mut backups: Vec<PathBackup> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut snapshot_path = |path: &Path| -> Result<()> {
-        if !seen.insert(path.to_path_buf()) {
-            return Ok(());
-        }
-        if path.is_file() {
-            backups.push(PathBackup::File(path.to_path_buf(), fs::read(path)?));
-        } else if path.is_dir() {
-            backups.push(PathBackup::Directory(path.to_path_buf()));
-        } else {
-            backups.push(PathBackup::Missing(path.to_path_buf()));
-        }
-        Ok(())
-    };
-
-    for old_path in &old_paths {
-        snapshot_path(old_path)?;
-    }
-    for (dest, _) in &prepared_writes {
-        snapshot_path(dest)?;
-    }
-
-    let head_path = canonical_root.join(".protovcs/HEAD");
-    let index_path = canonical_root.join(".protovcs/index");
-    let old_head = fs::read(&head_path).ok();
-    let old_index = fs::read(&index_path).ok();
-
-    let apply_res = (|| -> Result<()> {
-        // Delete files tracked in old HEAD but absent in target first (handles dir -> file transitions).
-        for old_path in &old_paths {
-            if old_path.is_file() {
-                fs::remove_file(old_path)?;
-                prune_empty_parents(&canonical_root, old_path);
-            }
-        }
-
-        // Write all target files.
-        for (dest, bytes) in &prepared_writes {
-            if dest.is_dir() {
-                fs::remove_dir(dest)?;
-            }
-            write_file_atomic(dest, bytes)?;
-        }
-
-        // Update index and HEAD only after filesystem writes succeed.
-        let new_index = Index {
-            entries: target_tree,
-        };
-        save_index(&canonical_root, &new_index)?;
-        write_file_atomic(&head_path, new_head.as_bytes())?;
-        Ok(())
-    })();
-
-    if let Err(err) = apply_res {
-        for backup in backups.into_iter().rev() {
-            match backup {
-                PathBackup::File(path, bytes) => {
-                    if path.is_dir() {
-                        let _ = fs::remove_dir(&path);
-                    }
-                    let _ = write_file_atomic(&path, &bytes);
-                }
-                PathBackup::Missing(path) => {
-                    if path.is_file() {
-                        let _ = fs::remove_file(&path);
-                    }
-                    prune_empty_parents(&canonical_root, &path);
-                }
-                PathBackup::Directory(path) => {
-                    if path.is_file() {
-                        let _ = fs::remove_file(&path);
-                    }
-                    let _ = fs::create_dir_all(&path);
-                }
-            }
-        }
-        match old_index {
-            Some(bytes) => {
-                let _ = write_file_atomic(&index_path, &bytes);
-            }
-            None => {
-                let _ = fs::remove_file(&index_path);
-            }
-        }
-        if let Some(bytes) = old_head {
-            let _ = write_file_atomic(&head_path, &bytes);
-        }
-        return Err(err);
-    }
-
-    println!("{}", label);
+            println!("Stopping server...");
+        })
+        .await?;
     Ok(())
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Commands::Init => {
-            let root = std::env::current_dir()?;
-            let proto_dir = root.join(".protovcs");
-            fs::create_dir_all(proto_dir.join("objects"))?;
-            fs::create_dir_all(proto_dir.join("refs/heads"))?;
-            let head_path = proto_dir.join("HEAD");
-            if !head_path.exists() {
-                fs::write(&head_path, "ref: refs/heads/main\n")?;
-            }
-            println!("Initialized empty ProtoVCS repository.");
-            Ok(())
-        }
-        Commands::Add { paths } => cmd_add(paths),
-        Commands::Commit { message } => cmd_commit(message),
-        Commands::Reset { paths } => {
-            let root = find_repo_root()?;
-            cmd_reset_in_repo(&root, paths)
-        }
-        Commands::Restore { paths } => {
-            let root = find_repo_root()?;
-            cmd_restore_in_repo(&root, paths)
-        }
-        Commands::Branch { name, json } => {
-            let root = find_repo_root()?;
-            cmd_branch_in_repo(&root, name, json)
-        }
-        Commands::Checkout { target } => {
-            let root = find_repo_root()?;
-            cmd_checkout_in_repo(&root, &target)
-        }
-        Commands::Log { oneline, json } => {
-            let root = find_repo_root()?;
-            let entries = log::get_log(&root)?;
-            if json {
-                log::print_log_json(&entries)?;
-            } else {
-                log::print_log(&entries, oneline);
-            }
-            Ok(())
-        }
-        Commands::Verify { commit } => {
-            let root = find_repo_root()?;
-            cmd_verify(&root, &commit)
-        }
-        Commands::Status { json } => {
-            let root = find_repo_root()
-                .context("Must be inside a ProtoVCS repository to run status")?;
-
-            if json {
-                let status = get_status(&root)?;
-                let (_head_hash, branch_opt) = resolve_head(&root)?;
-                let detached = branch_opt.is_none();
-                let to_change = |c: &status::Change| {
-                    let change = match c.change_type {
-                        status::ChangeType::New => "new",
-                        status::ChangeType::Modified => "modified",
-                        status::ChangeType::Deleted => "deleted",
-                    };
-                    serde_json::json!({"path": c.path, "change": change})
-                };
-                let mut staged: Vec<_> = status.staged.iter().map(to_change).collect();
-                let mut unstaged: Vec<_> = status.unstaged.iter().map(to_change).collect();
-                staged.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
-                unstaged.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
-                let mut untracked = status.untracked.clone();
-                untracked.sort();
-                let payload = serde_json::json!({
-                    "branch": branch_opt,
-                    "detached": detached,
-                    "staged": staged,
-                    "unstaged": unstaged,
-                    "untracked": untracked
-                });
-                println!("{}", serde_json::to_string(&payload)?);
-                return Ok(());
-            }
-
-            let (head_hash, branch_opt) = resolve_head(&root)?;
-            match (branch_opt, head_hash) {
-                (Some(branch), _) => println!("On branch {}", branch),
-                (None, Some(hash)) => {
-                    let short = hash.get(..8).unwrap_or(&hash);
-                    println!("HEAD detached at {}", short);
-                }
-                (None, None) => println!("On branch main"),
-            }
-
-            let status = get_status(&root)?;
-            let mut has_changes = false;
-
-            if !status.staged.is_empty() {
-                has_changes = true;
-                println!("\nChanges to be committed:");
-                println!("  (use \"proto reset <file>...\" to unstage)");
-                for change in &status.staged {
-                    let prefix = match change.change_type {
-                        status::ChangeType::New => "new file:  ",
-                        status::ChangeType::Modified => "modified: ",
-                        status::ChangeType::Deleted => "deleted:  ",
-                    };
-                    println!("        {}{}", prefix, change.path);
-                }
-            }
-
-            if !status.unstaged.is_empty() {
-                has_changes = true;
-                println!("\nChanges not staged for commit:");
-                println!("  (use \"proto add <file>...\" to update what will be committed)");
-                println!("  (use \"proto restore <file>...\" to discard changes)");
-                for change in &status.unstaged {
-                    let prefix = match change.change_type {
-                        status::ChangeType::New => "new file:  ",
-                        status::ChangeType::Modified => "modified: ",
-                        status::ChangeType::Deleted => "deleted:  ",
-                    };
-                    println!("        {}{}", prefix, change.path);
-                }
-            }
-
-            if !status.untracked.is_empty() {
-                has_changes = true;
-                println!("\nUntracked files:");
-                println!("  (use \"proto add <file>...\" to include in what will be committed)");
-                for path in &status.untracked {
-                    println!("        {}", path);
-                }
-            }
-
-            if !has_changes {
-                println!("\nnothing to commit, working tree clean");
-            }
-
-            Ok(())
-        }
-        Commands::Serve { port, bind } => {
-            let root = find_repo_root()?;
-            network::run_server(root, &bind, port).await
-        }
-        Commands::Join { address } => {
-            let root = find_repo_root()?;
-            let id = network::get_or_create_identity(&root)?;
-            let client = reqwest::Client::new();
-
-            let nonce_hex = fetch_challenge(&client, &address).await?;
-            let pub_key = hex::encode(id.verifying_key().to_bytes());
-            let signature = id.sign(&network::join_signing_bytes(&nonce_hex, &pub_key));
-
-            let my_info = network::NodeInfo {
-                pub_key,
-                role: network::NodeRole::Member,
-                address: "127.0.0.1".into(),
-                permissions: network::Permissions::default(),
-            };
-
-            let payload = network::JoinPayload {
-                info: my_info,
-                sig_hex: hex::encode(signature.to_bytes()),
-                nonce_hex,
-            };
-
-            let response_text = check_http_response(
-                client
-                    .post(format!("{}/join", address))
-                    .json(&payload)
-                    .send()
-                    .await?,
-                "Join",
-            )
-            .await?;
-            println!("Host Response: {}", response_text);
-            Ok(())
-        }
-        Commands::Vote { pub_key, address } => {
-            let root = find_repo_root()?;
-            let id = network::get_or_create_identity(&root)?;
-            let client = reqwest::Client::new();
-            let nonce_hex = fetch_challenge(&client, &address).await?;
-            let voter_pub_key = hex::encode(id.verifying_key().to_bytes());
-            let signature = id.sign(&network::vote_signing_bytes(
-                &nonce_hex,
-                &pub_key,
-                &voter_pub_key,
-            ));
-
-            let body = check_http_response(
-                client
-                    .post(format!("{}/vote", address))
-                    .json(&network::VotePayload {
-                        candidate: pub_key,
-                        voter: voter_pub_key,
-                        nonce_hex,
-                        sig_hex: hex::encode(signature.to_bytes()),
-                    })
-                    .send()
-                    .await?,
-                "Vote",
-            )
-            .await?;
-            println!("Vote Response: {}", body);
-            Ok(())
-        }
-        Commands::Shutdown { address } => {
-            let root = find_repo_root()?;
-            let id = network::get_or_create_identity(&root)?;
-            let client = reqwest::Client::new();
-            let nonce_hex = fetch_challenge(&client, &address).await?;
-            let requester_pub_key = hex::encode(id.verifying_key().to_bytes());
-            let signature = id.sign(&network::shutdown_signing_bytes(
-                &nonce_hex,
-                &requester_pub_key,
-            ));
-
-            let body = check_http_response(
-                client
-                    .post(format!("{}/shutdown", address))
-                    .json(&network::ShutdownPayload {
-                        requester: requester_pub_key,
-                        nonce_hex,
-                        sig_hex: hex::encode(signature.to_bytes()),
-                    })
-                    .send()
-                    .await?,
-                "Shutdown",
-            )
-            .await?;
-            println!("Server Response: {}", body);
-            Ok(())
-        }
-        Commands::Whoami => {
-            let root = find_repo_root()?;
-            let id = network::get_or_create_identity(&root)?;
-            println!("{}", hex::encode(id.verifying_key().to_bytes()));
-            Ok(())
-        }
-        Commands::Permissions {
-            allow_push,
-            allow_read,
-            allow_write,
-            address,
-        } => {
-            let root = find_repo_root()?;
-            let id = network::get_or_create_identity(&root)?;
-            let requester_pub_key = hex::encode(id.verifying_key().to_bytes());
-            let client = reqwest::Client::new();
-
-            // Preserve the server's current permissions for any flag not explicitly provided.
-            let mut perms = check_http_response(
-                client
-                    .get(format!(
-                        "{}/permissions?pub_key={}",
-                        address, requester_pub_key
-                    ))
-                    .send()
-                    .await?,
-                "Permissions query",
-            )
-            .await
-            .and_then(|body| {
-                serde_json::from_str::<network::Permissions>(&body)
-                    .context("Invalid permissions response from host")
-            })?;
-
-            if let Some(v) = allow_push {
-                perms.allow_remote_push = v;
-            }
-            if let Some(v) = allow_read {
-                perms.allow_read = v;
-            }
-            if let Some(v) = allow_write {
-                perms.allow_write = v;
-            }
-
-            let nonce_hex = fetch_challenge(&client, &address).await?;
-            let signature = id.sign(&network::permissions_signing_bytes(
-                &nonce_hex,
-                &requester_pub_key,
-                &perms,
-            ));
-
-            let body = check_http_response(
-                client
-                    .post(format!("{}/permissions", address))
-                    .json(&network::PermissionsPayload {
-                        requester: requester_pub_key,
-                        permissions: perms,
-                        nonce_hex,
-                        sig_hex: hex::encode(signature.to_bytes()),
-                    })
-                    .send()
-                    .await?,
-                "Permissions",
-            )
-            .await?;
-            println!("Permissions Response: {}", body);
-            Ok(())
-        }
-        Commands::Push {
-            file,
-            address,
-            tamper,
-        } => {
-            if !file.exists() {
-                anyhow::bail!("File not found: {:?}", file);
-            }
-
-            let base_dir = find_repo_root()
-                .context("Push must be run inside a ProtoVCS repository")?;
-            let id = network::get_or_create_identity(&base_dir)?;
-            let pub_key_hex = hex::encode(id.verifying_key().to_bytes());
-
-            let content = fs::read(&file)?;
-            let content_hash = hex::encode(Sha256::digest(&content));
-            let filename = file
-                .file_name()
-                .context("Invalid filename")?
-                .to_string_lossy()
-                .to_string();
-
-            let client = reqwest::Client::new();
-            let nonce_hex = fetch_challenge(&client, &address).await?;
-            let signature = id.sign(&network::push_signing_bytes(
-                &nonce_hex,
-                &filename,
-                &content_hash,
-            ));
-            let sig_hex = hex::encode(signature.to_bytes());
-
-            let content_to_send = if tamper {
-                b"THIS IS POST-SIGN TAMPERED CONTENT - THE HASH CHECK SHOULD REJECT THIS!".to_vec()
-            } else {
-                content
-            };
-
-            let payload = network::PushPayload {
-                pub_key: pub_key_hex,
-                filename,
-                content_hex: hex::encode(&content_to_send),
-                sig_hex,
-                content_hash,
-                nonce_hex,
-            };
-
-            let _ = check_http_response(
-                client
-                    .post(format!("{}/push", address))
-                    .json(&payload)
-                    .send()
-                    .await?,
-                "Push",
-            )
-            .await?;
-
-            println!("File pushed successfully!");
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Signer;
 
-    fn make_repo(label: &str) -> PathBuf {
+    fn make_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "protovcs-cli-{}-{}-{}",
+            "protovcs-net-{}-{}-{}",
             label,
             std::process::id(),
             TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(dir.join(".protovcs/objects")).unwrap();
-        fs::create_dir_all(dir.join(".protovcs/refs/heads")).unwrap();
-        fs::write(dir.join(".protovcs/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(dir.join(".protovcs")).unwrap();
         dir
     }
 
-    fn commit_snapshot(root: &Path, files: &[(&str, &[u8])], message: &str) -> String {
-        let mut index = Index::default();
-        for (name, bytes) in files {
-            let file_path = root.join(name);
-            write_file_atomic(&file_path, bytes).unwrap();
-            let hash = store_blob(root, &file_path).unwrap();
-            index.entries.insert(name.to_string(), hash);
-        }
-        save_index(root, &index).unwrap();
-        let tree = Tree::from_index(index);
-        let tree_hash = tree.store(root).unwrap();
-        let (parent, branch) = resolve_head(root).unwrap();
-        let id = network::get_or_create_identity(root).unwrap();
-        let commit = Commit::create_signed(
-            tree_hash,
-            parent.into_iter().collect(),
-            &id,
-            100,
-            message.to_string(),
-        )
-        .unwrap();
-        let commit_hash = commit.store(root).unwrap();
-        let b = branch.unwrap_or_else(|| "main".to_string());
-        write_file_atomic(
-            &root.join(".protovcs/refs/heads").join(&b),
-            commit_hash.as_bytes(),
-        )
-        .unwrap();
-        commit_hash
+    fn make_test_state(root: PathBuf, local_key: SigningKey, registry: NetworkRegistry) -> Arc<AppState> {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        Arc::new(AppState {
+            root,
+            registry: RwLock::new(registry),
+            shutdown_tx: tx,
+            identity: local_key,
+        })
     }
 
     #[test]
-    fn validate_rel_path_rejects_traversal_and_metadata() {
-        assert!(validate_rel_path("../../outside.txt").is_err());
-        assert!(validate_rel_path("/etc/passwd").is_err());
-        assert!(validate_rel_path("a/../b").is_err());
-        assert!(validate_rel_path(".protovcs/HEAD").is_err());
-        assert!(validate_rel_path("sub\\file.txt").is_err());
-        assert!(validate_rel_path("sub/file.txt").is_ok());
+    fn corrupt_registry_returns_error() {
+        let dir = make_temp_dir("corrupt-reg");
+        fs::write(dir.join(".protovcs/registry.json"), "{not valid json").unwrap();
+        assert!(NetworkRegistry::load(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn checkout_blocks_untracked_file_overwrite() {
-        let root = make_repo("untracked-collision");
-        let c1 = commit_snapshot(&root, &[("a.txt", b"v1")], "c1");
-        cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
-        let _c2 = commit_snapshot(&root, &[("a.txt", b"v1"), ("b.txt", b"tracked")], "c2");
+    fn prune_expired_challenges_removes_only_expired() {
+        let mut reg = NetworkRegistry::default();
+        reg.challenges.insert("expired".to_string(), 100);
+        reg.challenges.insert("boundary".to_string(), 200);
+        reg.challenges.insert("active".to_string(), 201);
 
-        cmd_checkout_in_repo(&root, "feature").unwrap();
-        assert!(!root.join("b.txt").exists());
-        fs::write(root.join("b.txt"), b"user untracked data").unwrap();
-
-        let err = cmd_checkout_in_repo(&root, "main").unwrap_err();
-        assert!(err.to_string().contains("untracked"));
-        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"user untracked data");
-        assert_eq!(resolve_head(&root).unwrap().0, Some(c1));
-        let _ = fs::remove_dir_all(&root);
+        reg.prune_expired_challenges(200);
+        assert!(!reg.challenges.contains_key("expired"));
+        assert!(!reg.challenges.contains_key("boundary"));
+        assert!(reg.challenges.contains_key("active"));
     }
 
-    #[test]
-    fn checkout_handles_file_dir_transition() {
-        let root = make_repo("file-dir");
-        let _c1 = commit_snapshot(&root, &[("item", b"file-contents")], "file");
-        cmd_branch_in_repo(&root, Some("with-dir".into()), false).unwrap();
-        cmd_checkout_in_repo(&root, "with-dir").unwrap();
+    #[tokio::test]
+    async fn member_cannot_self_update_permissions() {
+        let dir = make_temp_dir("perm-auth");
+        let host_key = SigningKey::from_bytes(&[1u8; 32]);
+        let member_key = SigningKey::from_bytes(&[2u8; 32]);
+        let member_pub = hex::encode(member_key.verifying_key().to_bytes());
 
-        fs::remove_file(root.join("item")).unwrap();
-        fs::create_dir_all(root.join("item")).unwrap();
-        write_file_atomic(&root.join("item/nested.txt"), b"nested").unwrap();
-        let h = store_blob(&root, &root.join("item/nested.txt")).unwrap();
-        let mut idx = Index::default();
-        idx.entries.insert("item/nested.txt".into(), h);
-        save_index(&root, &idx).unwrap();
-        let tree_hash = Tree::from_index(idx).store(&root).unwrap();
-        let (parent, _) = resolve_head(&root).unwrap();
-        let id = network::get_or_create_identity(&root).unwrap();
-        let c2 = Commit::create_signed(
-            tree_hash,
-            parent.into_iter().collect(),
-            &id,
-            101,
-            "dir".into(),
-        )
-        .unwrap()
-        .store(&root)
-        .unwrap();
-        write_file_atomic(&root.join(".protovcs/refs/heads/with-dir"), c2.as_bytes()).unwrap();
-
-        // Switch back from directory to file
-        cmd_checkout_in_repo(&root, "main").unwrap();
-        assert!(root.join("item").is_file());
-        assert_eq!(fs::read(root.join("item")).unwrap(), b"file-contents");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn store_blob_detects_corrupt_existing_object() {
-        let root = make_repo("corrupt-blob");
-        let file = root.join("hello.txt");
-        fs::write(&file, b"hello").unwrap();
-        let hash = store_blob(&root, &file).unwrap();
-        let obj = object_path(&root, &hash).unwrap();
-        fs::write(&obj, b"tampered").unwrap();
-
-        assert!(store_blob(&root, &file).is_err());
-        assert!(read_verified_blob(&root, &hash).is_err());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cmd_add_directory_stages_deletions() {
-        let root = make_repo("dir-delete");
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("sub/keep.txt"), b"keep").unwrap();
-        fs::write(root.join("sub/gone.txt"), b"gone").unwrap();
-        cmd_add_in_repo(&root, vec![root.join("sub")]).unwrap();
-        assert_eq!(load_index(&root).unwrap().entries.len(), 2);
-
-        fs::remove_file(root.join("sub/gone.txt")).unwrap();
-        cmd_add_in_repo(&root, vec![root.join("sub")]).unwrap();
-        let entries = load_index(&root).unwrap().entries;
-        assert!(entries.contains_key("sub/keep.txt"));
-        assert!(!entries.contains_key("sub/gone.txt"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn checkout_rejects_corrupt_branch_ref() {
-        let root = make_repo("bad-ref");
-        fs::write(root.join(".protovcs/refs/heads/broken"), "not-a-sha256").unwrap();
-        let err = cmd_checkout_in_repo(&root, "broken").unwrap_err();
-        assert!(err.to_string().contains("Corrupt branch reference"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn reset_and_restore_roundtrip() {
-        let root = make_repo("reset-restore");
-        commit_snapshot(&root, &[("a.txt", b"v1")], "initial");
-
-        let a_path = root.join("a.txt");
-        fs::write(&a_path, b"v2").unwrap();
-        let new_hash = store_blob(&root, &a_path).unwrap();
-        let mut idx = load_index(&root).unwrap();
-        idx.entries.insert("a.txt".into(), new_hash);
-        save_index(&root, &idx).unwrap();
-
-        cmd_reset_in_repo(&root, vec![a_path.clone()]).unwrap();
-        let st = get_status(&root).unwrap();
-        assert!(st.staged.is_empty());
-        assert_eq!(st.unstaged.len(), 1);
-
-        cmd_restore_in_repo(&root, vec![a_path.clone()]).unwrap();
-        assert_eq!(fs::read(&a_path).unwrap(), b"v1");
-        let st2 = get_status(&root).unwrap();
-        assert!(st2.staged.is_empty() && st2.unstaged.is_empty());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn branch_and_checkout_switch_and_detach() {
-        let root = make_repo("branch-checkout");
-        let c1 = commit_snapshot(&root, &[("a.txt", b"first")], "c1");
-        cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
-        assert!(cmd_branch_in_repo(&root, Some("../bad".into()), false).is_err());
-
-        let c2 = commit_snapshot(&root, &[("a.txt", b"second"), ("b.txt", b"only-main")], "c2");
-
-        fs::write(root.join("a.txt"), b"dirty").unwrap();
-        assert!(cmd_checkout_in_repo(&root, "feature").is_err());
-        cmd_restore_in_repo(&root, vec![root.join("a.txt")]).unwrap();
-
-        cmd_checkout_in_repo(&root, "feature").unwrap();
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"first");
-        assert!(!root.join("b.txt").exists());
-        assert_eq!(
-            resolve_head(&root).unwrap(),
-            (Some(c1.clone()), Some("feature".into()))
+        let mut reg = NetworkRegistry::default();
+        reg.nodes.insert(
+            member_pub.clone(),
+            NodeInfo {
+                pub_key: member_pub.clone(),
+                role: NodeRole::Member,
+                address: "127.0.0.1:4444".into(),
+                permissions: Permissions::default(),
+            },
         );
 
-        cmd_checkout_in_repo(&root, &c2).unwrap();
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"second");
-        assert!(root.join("b.txt").exists());
-        assert_eq!(resolve_head(&root).unwrap(), (Some(c2), None));
+        let perms = Permissions {
+            allow_read: true,
+            allow_write: true,
+            allow_remote_push: true,
+        };
+        let nonce = "dd".repeat(32);
+        let sig_hex = hex::encode(
+            member_key
+                .sign(&permissions_signing_bytes(&nonce, &member_pub, &perms))
+                .to_bytes(),
+        );
+        let state = make_test_state(dir.clone(), host_key, reg);
 
-        let _ = fs::remove_dir_all(&root);
+        let res = permissions_handler(
+            State(state),
+            Json(PermissionsPayload {
+                requester: member_pub,
+                permissions: perms,
+                nonce_hex: nonce,
+                sig_hex,
+            }),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("Only the Host"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vote_rejects_self_vote_and_unregistered_candidate() {
+        let dir = make_temp_dir("vote-guards");
+        let local_key = SigningKey::from_bytes(&[1u8; 32]);
+        let voter_key = SigningKey::from_bytes(&[2u8; 32]);
+        let voter_pub = hex::encode(voter_key.verifying_key().to_bytes());
+
+        let mut reg = NetworkRegistry::default();
+        reg.nodes.insert(
+            voter_pub.clone(),
+            NodeInfo {
+                pub_key: voter_pub.clone(),
+                role: NodeRole::Member,
+                address: "127.0.0.1:4444".into(),
+                permissions: Permissions::default(),
+            },
+        );
+
+        let state = make_test_state(dir.clone(), local_key, reg);
+
+        let nonce = "ee".repeat(32);
+        let self_sig = hex::encode(
+            voter_key
+                .sign(&vote_signing_bytes(&nonce, &voter_pub, &voter_pub))
+                .to_bytes(),
+        );
+        let self_res = vote_handler(
+            State(Arc::clone(&state)),
+            Json(VotePayload {
+                candidate: voter_pub.clone(),
+                voter: voter_pub.clone(),
+                nonce_hex: nonce.clone(),
+                sig_hex: self_sig,
+            }),
+        )
+        .await;
+        assert!(self_res.unwrap_err().to_string().contains("yourself"));
+
+        let unknown = "f".repeat(64);
+        let unk_sig = hex::encode(
+            voter_key
+                .sign(&vote_signing_bytes(&nonce, &unknown, &voter_pub))
+                .to_bytes(),
+        );
+        let unk_res = vote_handler(
+            State(state),
+            Json(VotePayload {
+                candidate: unknown,
+                voter: voter_pub,
+                nonce_hex: nonce,
+                sig_hex: unk_sig,
+            }),
+        )
+        .await;
+        assert!(unk_res.unwrap_err().to_string().contains("not a member"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_filename_handles_windows_reserved_names() {
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("../COM1.log"), "_COM1.log");
+        assert_eq!(sanitize_filename("normal_file.rs"), "normal_file.rs");
+    }
+
+    #[tokio::test]
+    async fn join_strips_client_permissions_and_preserves_existing_node() {
+        let dir = make_temp_dir("join-hardening");
+        let host_key = SigningKey::from_bytes(&[1u8; 32]);
+        let host_pub = hex::encode(host_key.verifying_key().to_bytes());
+        let client_key = SigningKey::from_bytes(&[3u8; 32]);
+        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
+
+        let mut reg = NetworkRegistry::default();
+        reg.nodes.insert(
+            host_pub.clone(),
+            NodeInfo {
+                pub_key: host_pub,
+                role: NodeRole::Host,
+                address: "127.0.0.1:3333".into(),
+                permissions: Permissions::default(),
+            },
+        );
+        let nonce1 = "aa".repeat(32);
+        let nonce2 = "bb".repeat(32);
+        let nonce_exp = "cc".repeat(32);
+        let now = now_secs();
+        reg.challenges.insert(nonce1.clone(), now + 60);
+        reg.challenges.insert(nonce2.clone(), now + 60);
+        reg.challenges.insert(nonce_exp.clone(), now.saturating_sub(5));
+
+        let state = make_test_state(dir.clone(), host_key, reg);
+
+        // Expired challenge reports expired (not "invalid or reused")
+        let exp_sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce_exp, &client_pub))
+                .to_bytes(),
+        );
+        let exp_res = join_handler(
+            State(Arc::clone(&state)),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub.clone(),
+                    role: NodeRole::Host,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions {
+                        allow_read: true,
+                        allow_write: true,
+                        allow_remote_push: true,
+                    },
+                },
+                sig_hex: exp_sig,
+                nonce_hex: nonce_exp,
+            }),
+        )
+        .await;
+        assert!(exp_res.unwrap_err().to_string().contains("expired"));
+
+        // First join strips claimed Host role & permissions
+        let sig1 = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce1, &client_pub))
+                .to_bytes(),
+        );
+        let res1 = join_handler(
+            State(Arc::clone(&state)),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub.clone(),
+                    role: NodeRole::Host,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions {
+                        allow_read: true,
+                        allow_write: true,
+                        allow_remote_push: true,
+                    },
+                },
+                sig_hex: sig1,
+                nonce_hex: nonce1,
+            }),
+        )
+        .await;
+        assert!(res1.unwrap().contains("Member"));
+        {
+            let mut r = write_registry(&state);
+            let n = r.nodes.get_mut(&client_pub).unwrap();
+            assert_eq!(n.role, NodeRole::Member);
+            assert_eq!(n.permissions, Permissions::default());
+            // Grant a permission locally, then ensure re-join does not wipe it
+            n.permissions.allow_remote_push = true;
+        }
+
+        // Re-join updates address only without resetting permissions
+        let sig2 = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce2, &client_pub))
+                .to_bytes(),
+        );
+        let res2 = join_handler(
+            State(Arc::clone(&state)),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub.clone(),
+                    role: NodeRole::Member,
+                    address: "127.0.0.1:6666".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: sig2,
+                nonce_hex: nonce2,
+            }),
+        )
+        .await;
+        assert!(res2.unwrap().contains("Already registered"));
+        let r = read_registry(&state);
+        let n = r.nodes.get(&client_pub).unwrap();
+        assert_eq!(n.address, "127.0.0.1:6666");
+        assert!(n.permissions.allow_remote_push);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_bad_signature_does_not_consume_nonce() {
+        let dir = make_temp_dir("join-bad-sig");
+        let host_key = SigningKey::from_bytes(&[1u8; 32]);
+        let host_pub = hex::encode(host_key.verifying_key().to_bytes());
+        let client_key = SigningKey::from_bytes(&[3u8; 32]);
+        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
+        let attacker = SigningKey::from_bytes(&[4u8; 32]);
+
+        let mut reg = NetworkRegistry::default();
+        reg.nodes.insert(
+            host_pub.clone(),
+            NodeInfo {
+                pub_key: host_pub,
+                role: NodeRole::Host,
+                address: "127.0.0.1:3333".into(),
+                permissions: Permissions::default(),
+            },
+        );
+        let nonce = "ab".repeat(32);
+        reg.challenges.insert(nonce.clone(), now_secs() + 60);
+        let state = make_test_state(dir.clone(), host_key, reg);
+
+        let bad_sig = hex::encode(
+            attacker
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let bad_res = join_handler(
+            State(Arc::clone(&state)),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub.clone(),
+                    role: NodeRole::Member,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: bad_sig,
+                nonce_hex: nonce.clone(),
+            }),
+        )
+        .await;
+        assert!(bad_res
+            .unwrap_err()
+            .to_string()
+            .contains("Signature verification failed"));
+
+        let good_sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let good_res = join_handler(
+            State(state),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub,
+                    role: NodeRole::Member,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: good_sig,
+                nonce_hex: nonce,
+            }),
+        )
+        .await;
+        assert!(good_res.unwrap().contains("Member"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn join_without_host_is_rejected() {
+        let dir = make_temp_dir("join-no-host");
+        let local_key = SigningKey::from_bytes(&[1u8; 32]);
+        let client_key = SigningKey::from_bytes(&[3u8; 32]);
+        let client_pub = hex::encode(client_key.verifying_key().to_bytes());
+        let nonce = "cd".repeat(32);
+        let mut reg = NetworkRegistry::default();
+        reg.challenges.insert(nonce.clone(), now_secs() + 60);
+        let state = make_test_state(dir.clone(), local_key, reg);
+
+        let sig = hex::encode(
+            client_key
+                .sign(&join_signing_bytes(&nonce, &client_pub))
+                .to_bytes(),
+        );
+        let res = join_handler(
+            State(state),
+            Json(JoinPayload {
+                info: NodeInfo {
+                    pub_key: client_pub,
+                    role: NodeRole::Host,
+                    address: "127.0.0.1:5555".into(),
+                    permissions: Permissions::default(),
+                },
+                sig_hex: sig,
+                nonce_hex: nonce,
+            }),
+        )
+        .await;
+        assert!(res.unwrap_err().to_string().contains("No Host registered"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
