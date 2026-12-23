@@ -97,7 +97,7 @@ pub fn read_verified_tree(root: &Path, hash: &str) -> Result<Tree> {
     let bytes = read_object_bytes(root, &hash)?;
     let tree: Tree = serde_json::from_slice(&bytes)
         .with_context(|| format!("Corrupt tree object: {}", hash))?;
-    let actual = tree.hash();
+    let actual = tree.hash()?;
     if actual != hash {
         bail!(
             "Corrupt tree object {}: expected hash {}, got {}",
@@ -115,7 +115,7 @@ pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
     let bytes = read_object_bytes(root, &hash)?;
     let commit: Commit = serde_json::from_slice(&bytes)
         .with_context(|| format!("Corrupt commit object: {}", hash))?;
-    let actual = commit.hash();
+    let actual = commit.hash()?;
     if actual != hash {
         bail!(
             "Corrupt commit object {}: expected hash {}, got {}",
@@ -146,7 +146,7 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
 
     let obj_dir = path
         .parent()
-        .expect("object path always has a parent directory");
+        .ok_or_else(|| anyhow::anyhow!("object path has no parent directory"))?;
     fs::create_dir_all(obj_dir)?;
 
     let bytes = serde_json::to_vec(value)?;
@@ -214,17 +214,18 @@ impl Tree {
     }
 
     /// Compute the deterministic SHA-256 hash of this tree's canonical JSON.
-    pub fn hash(&self) -> String {
+    pub fn hash(&self) -> Result<String> {
         // Sort keys so the hash is deterministic regardless of insertion order.
         let mut sorted: Vec<(&String, &String)> = self.entries.iter().collect();
         sorted.sort_by_key(|(k, _)| *k);
-        let canonical = serde_json::to_string(&sorted).expect("tree serialization failed");
-        hex::encode(Sha256::digest(canonical.as_bytes()))
+        let canonical = serde_json::to_string(&sorted)
+            .map_err(|e| anyhow::anyhow!("tree serialization failed: {}", e))?;
+        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
     }
 
     /// Persist the tree as a loose object under `.protovcs/objects/<hash[..2]>/<hash[2..]>`.
     pub fn store(&self, root: &Path) -> Result<String> {
-        let hash = self.hash();
+        let hash = self.hash()?;
         write_object(root, &hash, self)?;
         Ok(hash)
     }
@@ -258,7 +259,7 @@ struct CommitSigningBody<'a> {
 
 impl Commit {
     /// Bytes signed by the author. The stored object hash also covers `signature`.
-    pub fn signing_bytes(&self) -> Vec<u8> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let body = CommitSigningBody {
             tree: &self.tree,
             parents: &self.parents,
@@ -267,12 +268,10 @@ impl Commit {
             message: &self.message,
         };
         let mut bytes = b"PROTOVCS:COMMIT:v1|".to_vec();
-        bytes.extend_from_slice(
-            serde_json::to_string(&body)
-                .expect("commit signing serialization failed")
-                .as_bytes(),
-        );
-        bytes
+        let serialized = serde_json::to_string(&body)
+            .map_err(|e| anyhow::anyhow!("commit signing serialization failed: {}", e))?;
+        bytes.extend_from_slice(serialized.as_bytes());
+        Ok(bytes)
     }
 
     /// Create a commit authored and signed by `signing_key`.
@@ -295,7 +294,8 @@ impl Commit {
             message,
             signature: String::new(),
         };
-        commit.signature = hex::encode(signing_key.sign(&commit.signing_bytes()).to_bytes());
+        let signing = commit.signing_bytes()?;
+        commit.signature = hex::encode(signing_key.sign(&signing).to_bytes());
         Ok(commit)
     }
 
@@ -316,8 +316,9 @@ impl Commit {
             .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
         let signature = Signature::from_bytes(&sig_array);
 
+        let signing = self.signing_bytes()?;
         verifying_key
-            .verify(&self.signing_bytes(), &signature)
+            .verify(&signing, &signature)
             .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
         let _ = normalize_hash(&self.tree)?;
         for parent in &self.parents {
@@ -327,15 +328,16 @@ impl Commit {
     }
 
     /// Compute the deterministic SHA-256 hash of this commit's canonical JSON.
-    pub fn hash(&self) -> String {
-        let canonical = serde_json::to_string(self).expect("commit serialization failed");
-        hex::encode(Sha256::digest(canonical.as_bytes()))
+    pub fn hash(&self) -> Result<String> {
+        let canonical = serde_json::to_string(self)
+            .map_err(|e| anyhow::anyhow!("commit serialization failed: {}", e))?;
+        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
     }
 
     /// Persist the commit as a loose object and return its hash.
     pub fn store(&self, root: &Path) -> Result<String> {
         self.verify_signature()?;
-        let hash = self.hash();
+        let hash = self.hash()?;
         write_object(root, &hash, self)?;
         Ok(hash)
     }
@@ -412,7 +414,7 @@ mod tests {
         let mut entries = HashMap::new();
         entries.insert("file.txt".to_string(), "a".repeat(64));
         let tree = Arc::new(Tree { entries });
-        let expected_hash = tree.hash();
+        let expected_hash = tree.hash().unwrap();
 
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -428,7 +430,7 @@ mod tests {
 
         let obj_path = object_path(&dir, &expected_hash).unwrap();
         let parsed: Tree = serde_json::from_slice(&fs::read(obj_path).unwrap()).unwrap();
-        assert_eq!(parsed.hash(), expected_hash);
+        assert_eq!(parsed.hash().unwrap(), expected_hash);
         let _ = fs::remove_dir_all(&*dir);
     }
 
