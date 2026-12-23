@@ -1,1 +1,1 @@
-$(cat /tmp/main.rs)
+PLACEHOLDER_WILL_BE_REPLACED
