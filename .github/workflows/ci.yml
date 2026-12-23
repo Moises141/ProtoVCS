@@ -1,10 +1,14 @@
-﻿name: CI
+name: CI
 
 on:
   push:
-    branches: [main, optimize/core-and-tests]
+    branches: [main, Dev-build]
   pull_request:
-    branches: [main]
+    branches: [main, Dev-build]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -29,7 +33,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
 
