@@ -1,6 +1,8 @@
 // src/status.rs
 use anyhow::Result;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 use walkdir::WalkDir;
 use crate::objects::{hash_file, read_verified_commit, read_verified_tree, resolve_head, Index};
@@ -28,12 +30,15 @@ pub struct Change {
 pub fn get_status(root: &Path) -> Result<Status> {
     let head_tree = get_head_tree(root)?;
     let index = get_index(root)?;
-    let working = scan_working_tree(root)?;
+    let (working_tracked, mut untracked) = scan_working_tree(root, &index)?;
+    untracked.sort();
 
-    let mut status = Status::default();
+    let mut status = Status {
+        untracked,
+        ..Status::default()
+    };
     compute_staged(&head_tree, &index, &mut status.staged);
-    compute_unstaged(&working, &index, &mut status.unstaged);
-    compute_untracked(&working, &index, &mut status.untracked);
+    compute_unstaged(&working_tracked, &index, &mut status.unstaged);
 
     Ok(status)
 }
@@ -53,12 +58,17 @@ fn get_index(root: &Path) -> Result<HashMap<String, String>> {
     if !index_path.exists() {
         return Ok(HashMap::new());
     }
-    let index: Index = serde_json::from_reader(std::fs::File::open(index_path)?)?;
+    let reader = BufReader::new(File::open(index_path)?);
+    let index: Index = serde_json::from_reader(reader)?;
     Ok(index.entries)
 }
 
-fn scan_working_tree(root: &Path) -> Result<HashMap<String, String>> {
-    let mut map = HashMap::new();
+fn scan_working_tree(
+    root: &Path,
+    index: &HashMap<String, String>,
+) -> Result<(HashMap<String, String>, Vec<String>)> {
+    let mut tracked_hashes = HashMap::with_capacity(index.len());
+    let mut untracked = Vec::new();
     let protovcs_dir = root.join(".protovcs");
     let received_dir = root.join("received");
 
@@ -76,10 +86,18 @@ fn scan_working_tree(root: &Path) -> Result<HashMap<String, String>> {
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
-        let hash = hash_file(entry.path())?;
-        map.insert(rel_path, hash);
+
+        if index.contains_key(&rel_path) {
+            let hash = hash_file(entry.path())?;
+            tracked_hashes.insert(rel_path, hash);
+        } else {
+            // Files removed from the index but still on disk are untracked,
+            // including staged deletions. No need to read or hash them.
+            untracked.push(rel_path);
+        }
     }
-    Ok(map)
+
+    Ok((tracked_hashes, untracked))
 }
 
 fn compute_staged(
@@ -108,15 +126,16 @@ fn compute_staged(
             });
         }
     }
+    staged.sort_by(|a, b| a.path.cmp(&b.path));
 }
 
 fn compute_unstaged(
-    working: &HashMap<String, String>,
+    working_tracked: &HashMap<String, String>,
     index: &HashMap<String, String>,
     unstaged: &mut Vec<Change>,
 ) {
     for (path, index_hash) in index {
-        if let Some(working_hash) = working.get(path) {
+        if let Some(working_hash) = working_tracked.get(path) {
             if working_hash != index_hash {
                 unstaged.push(Change {
                     path: path.clone(),
@@ -130,23 +149,11 @@ fn compute_unstaged(
             });
         }
     }
-}
-
-fn compute_untracked(
-    working: &HashMap<String, String>,
-    index: &HashMap<String, String>,
-    untracked: &mut Vec<String>,
-) {
-    for path in working.keys() {
-        // Files removed from the index but still on disk are untracked, including staged deletions.
-        if !index.contains_key(path) {
-            untracked.push(path.clone());
-        }
-    }
-    untracked.sort();
+    unstaged.sort_by(|a, b| a.path.cmp(&b.path));
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::fs;
@@ -176,6 +183,36 @@ mod tests {
         let status = get_status(&root).unwrap();
         assert_eq!(status.untracked, vec!["hello.txt".to_string()]);
         assert!(!status.untracked.iter().any(|p| p.starts_with(".protovcs")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_unstaged_and_untracked_are_sorted_deterministically() {
+        let root = make_repo("sorted-output");
+        fs::write(root.join("c.txt"), "c").unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("z.txt"), "z").unwrap();
+        fs::write(root.join("m.txt"), "m").unwrap();
+
+        let mut entries = HashMap::new();
+        entries.insert("c.txt".to_string(), "0".repeat(64));
+        entries.insert("a.txt".to_string(), "0".repeat(64));
+        let index = Index { entries };
+        fs::write(
+            root.join(".protovcs/index"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let status = get_status(&root).unwrap();
+        let staged_paths: Vec<_> = status.staged.iter().map(|c| c.path.as_str()).collect();
+        let unstaged_paths: Vec<_> = status.unstaged.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(staged_paths, vec!["a.txt", "c.txt"]);
+        assert_eq!(unstaged_paths, vec!["a.txt", "c.txt"]);
+        assert_eq!(
+            status.untracked,
+            vec!["m.txt".to_string(), "z.txt".to_string()]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
