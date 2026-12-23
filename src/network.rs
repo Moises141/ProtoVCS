@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Json, Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -607,6 +608,60 @@ async fn permissions_handler(
 
 // --- Push ---
 
+
+async fn push_binary_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<String, HandlerError> {
+    const MAX_BODY: usize = 16 * 1024 * 1024;
+    if body.len() > MAX_BODY {
+        return Err(HandlerError::bad_request("payload too large"));
+    }
+
+    let pub_key = required_header(&headers, "x-protovcs-pubkey")?;
+    let filename = required_header(&headers, "x-protovcs-filename")?;
+    let content_hash = required_header(&headers, "x-protovcs-content-hash")?;
+    let nonce_hex = required_header(&headers, "x-protovcs-nonce")?;
+    let sig_hex = required_header(&headers, "x-protovcs-signature")?;
+
+    // Verify hash against raw body first
+    let actual = hex::encode(Sha256::digest(&body));
+    if actual != content_hash {
+        return Err(HandlerError::bad_request("content-hash mismatch"));
+    }
+
+    // Verify signature over the domain-separated string (same as before)
+    verify_signed_nonce(
+        &state,
+        nonce_hex,
+        pub_key,
+        sig_hex,
+        &push_signing_bytes(nonce_hex, filename, content_hash),
+    )?;
+
+    // Sanitize after signature verification
+    let safe_name = sanitize_filename(filename)
+        .map_err(|e| HandlerError::bad_request(e.to_string()))?;
+
+    // Write atomically under received/<pubkey>/
+    let dest_dir = state.root.join("received").join(pub_key);
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+    let dest = dest_dir.join(&safe_name);
+    write_file_atomic(&dest, &body)
+        .map_err(|e| HandlerError::internal(e.to_string()))?;
+
+    Ok(format!("Received {}", safe_name))
+}
+
+fn required_header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Result<&'a str, HandlerError> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| HandlerError::bad_request(format!("missing or invalid header: {}", name)))
+}
+
 async fn push_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PushPayload>,
@@ -857,7 +912,7 @@ pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
             "/permissions",
             get(get_permissions_handler).post(permissions_handler),
         )
-        .route("/push", post(push_handler))
+        .route("/push", post(push_binary_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(shared_state);
 
