@@ -78,6 +78,12 @@ ProtoVCS never stages these:
 
 `restore` and `checkout` refuse to write them. If an earlier version staged any of these, run `add .` and then `commit` to untrack them. The files stay on disk. Commits that already contain them cannot be checked out.
 
+## File Modes
+
+On Linux and macOS, ProtoVCS records each file's executable bit. A `chmod` on its own counts as a change. On Windows the recorded bit is kept as it is.
+
+Commits made before this feature have no modes. After upgrading, scripts that are executable show as modified until you run `add .` and `commit`.
+
 ## Networking Usage
 
 ```bash

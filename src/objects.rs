@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -192,19 +192,64 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Index {
     pub entries: HashMap<String, String>,
+    /// Paths with the executable bit. Left out of the JSON when empty, so
+    /// files written by earlier versions read back unchanged.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub executable: BTreeSet<String>,
+}
+
+/// Git's rule: a file is executable if its owner can execute it.
+/// Always false on platforms without Unix permissions.
+pub fn is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Add or remove the executable bits. Does nothing on non-Unix platforms.
+pub fn set_executable(path: &Path, executable: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        let mode = perms.mode();
+        perms.set_mode(if executable {
+            mode | 0o100 | ((mode & 0o444) >> 2)
+        } else {
+            mode & !0o111
+        });
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+    Ok(())
 }
 
 /// A tree object records a snapshot of the index (path → blob hash).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Tree {
     pub entries: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub executable: BTreeSet<String>,
 }
 
 impl Tree {
     /// Build a Tree from the current index.
     pub fn from_index(index: Index) -> Self {
+        let mut executable = index.executable;
+        executable.retain(|p| index.entries.contains_key(p));
         Tree {
             entries: index.entries,
+            executable,
         }
     }
 
@@ -213,7 +258,12 @@ impl Tree {
         // Sort keys so the hash is deterministic regardless of insertion order.
         let mut sorted: Vec<(&String, &String)> = self.entries.iter().collect();
         sorted.sort_by_key(|(k, _)| *k);
-        let canonical = serde_json::to_string(&sorted)
+        // Trees without executables hash exactly as they did before modes existed.
+        let canonical = if self.executable.is_empty() {
+            serde_json::to_string(&sorted)
+        } else {
+            serde_json::to_string(&(&sorted, &self.executable))
+        }
             .map_err(|e| anyhow::anyhow!("tree serialization failed: {}", e))?;
         Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
     }
@@ -340,6 +390,17 @@ impl Commit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_hash_is_unchanged_without_executables() {
+        let mut tree = super::Tree::default();
+        tree.entries.insert("a".into(), "0".repeat(64));
+        let legacy = format!("[[\"a\",\"{}\"]]", "0".repeat(64));
+        let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(legacy.as_bytes()));
+        assert_eq!(tree.hash().unwrap(), expected);
+        tree.executable.insert("a".into());
+        assert_ne!(tree.hash().unwrap(), expected);
+    }
+
     use super::*;
     use std::sync::Arc;
     use std::thread;
@@ -408,7 +469,7 @@ mod tests {
         let dir = Arc::new(make_temp_dir("concurrent"));
         let mut entries = HashMap::new();
         entries.insert("file.txt".to_string(), "a".repeat(64));
-        let tree = Arc::new(Tree { entries });
+        let tree = Arc::new(Tree { entries, ..Default::default() });
         let expected_hash = tree.hash().unwrap();
 
         let handles: Vec<_> = (0..8)
@@ -434,7 +495,7 @@ mod tests {
         let dir = make_temp_dir("overwrite");
         let mut entries = HashMap::new();
         entries.insert("a.txt".to_string(), "b".repeat(64));
-        let tree = Tree { entries };
+        let tree = Tree { entries, ..Default::default() };
         let hash = tree.store(&dir).unwrap();
         let obj_path = object_path(&dir, &hash).unwrap();
         let first_bytes = fs::read(&obj_path).unwrap();
@@ -463,7 +524,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let mut entries = HashMap::new();
         entries.insert("a.txt".to_string(), "b".repeat(64));
-        let tree = Tree { entries };
+        let tree = Tree { entries, ..Default::default() };
         let tree_hash = tree.store(&dir).unwrap();
         let commit = Commit::create_signed(tree_hash.clone(), vec![], &key, 1, "ok".into()).unwrap();
         let commit_hash = commit.store(&dir).unwrap();

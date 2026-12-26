@@ -1,11 +1,13 @@
 // src/status.rs
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use walkdir::WalkDir;
-use crate::objects::{hash_file, read_verified_commit, read_verified_tree, resolve_head, Index};
+use crate::objects::{
+    hash_file, is_executable, read_verified_commit, read_verified_tree, resolve_head, Index, Tree,
+};
 
 /// True if any component is VCS metadata. Case-insensitive for Windows and macOS.
 pub fn is_protected_path(rel: &str) -> bool {
@@ -42,46 +44,73 @@ pub struct Change {
 }
 
 pub fn get_status(root: &Path) -> Result<Status> {
-    let head_tree = get_head_tree(root)?;
+    let head = get_head_tree(root)?;
     let index = get_index(root)?;
-    let (working_tracked, mut untracked) = scan_working_tree(root, &index)?;
+    let (working_tracked, working_exec, mut untracked) = scan_working_tree(root, &index.entries)?;
     untracked.sort();
 
     let mut status = Status {
         untracked,
         ..Status::default()
     };
-    compute_staged(&head_tree, &index, &mut status.staged);
-    compute_unstaged(&working_tracked, &index, &mut status.unstaged);
+    compute_staged(&head.entries, &index.entries, &mut status.staged);
+    compute_unstaged(&working_tracked, &index.entries, &mut status.unstaged);
+
+    // Mode-only changes: same content, different executable bit.
+    add_mode_changes(&mut status.staged, &index.entries, |p| {
+        head.entries.contains_key(p)
+            && head.executable.contains(p) != index.executable.contains(p)
+    });
+    if cfg!(unix) {
+        add_mode_changes(&mut status.unstaged, &index.entries, |p| {
+            working_tracked.contains_key(p)
+                && working_exec.contains(p) != index.executable.contains(p)
+        });
+    }
 
     Ok(status)
 }
 
-fn get_head_tree(root: &Path) -> Result<HashMap<String, String>> {
+fn add_mode_changes(
+    changes: &mut Vec<Change>,
+    index: &HashMap<String, String>,
+    differs: impl Fn(&String) -> bool,
+) {
+    for path in index.keys() {
+        if differs(path) && !changes.iter().any(|c| &c.path == path) {
+            changes.push(Change {
+                path: path.clone(),
+                change_type: ChangeType::Modified,
+            });
+        }
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+fn get_head_tree(root: &Path) -> Result<Tree> {
     let (Some(commit_hash), _) = resolve_head(root)? else {
-        return Ok(HashMap::new());
+        return Ok(Tree::default());
     };
 
     let commit = read_verified_commit(root, &commit_hash)?;
-    let tree = read_verified_tree(root, &commit.tree)?;
-    Ok(tree.entries)
+    read_verified_tree(root, &commit.tree)
 }
 
-fn get_index(root: &Path) -> Result<HashMap<String, String>> {
+fn get_index(root: &Path) -> Result<Index> {
     let index_path = root.join(".protovcs/index");
     if !index_path.exists() {
-        return Ok(HashMap::new());
+        return Ok(Index::default());
     }
     let reader = BufReader::new(File::open(index_path)?);
-    let index: Index = serde_json::from_reader(reader)?;
-    Ok(index.entries)
+    Ok(serde_json::from_reader(reader)?)
 }
 
 fn scan_working_tree(
     root: &Path,
     index: &HashMap<String, String>,
-) -> Result<(HashMap<String, String>, Vec<String>)> {
+) -> Result<(HashMap<String, String>, HashSet<String>, Vec<String>)> {
     let mut tracked_hashes = HashMap::with_capacity(index.len());
+    let mut tracked_exec = HashSet::new();
     let mut untracked = Vec::new();
     let protovcs_dir = root.join(".protovcs");
 
@@ -102,6 +131,9 @@ fn scan_working_tree(
 
         if index.contains_key(&rel_path) {
             let hash = hash_file(entry.path())?;
+            if is_executable(&entry.metadata()?) {
+                tracked_exec.insert(rel_path.clone());
+            }
             tracked_hashes.insert(rel_path, hash);
         } else if !is_excluded_path(&rel_path) {
             // Files removed from the index but still on disk are untracked,
@@ -110,7 +142,7 @@ fn scan_working_tree(
         }
     }
 
-    Ok((tracked_hashes, untracked))
+    Ok((tracked_hashes, tracked_exec, untracked))
 }
 
 fn compute_staged(
@@ -210,7 +242,7 @@ mod tests {
         let mut entries = HashMap::new();
         entries.insert("c.txt".to_string(), "0".repeat(64));
         entries.insert("a.txt".to_string(), "0".repeat(64));
-        let index = Index { entries };
+        let index = Index { entries, ..Default::default() };
         fs::write(
             root.join(".protovcs/index"),
             serde_json::to_vec(&index).unwrap(),
