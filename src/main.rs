@@ -455,11 +455,26 @@ fn normalize_rel_path(root: &Path, input: &Path) -> Result<String> {
             .to_string_lossy()
             .replace('\\', "/")
     } else {
-        let stripped = abs
+        // A missing path cannot be canonicalized, so resolve its closest
+        // existing parent and re-attach the rest. This keeps both sides of the
+        // prefix check in the same spelling.
+        let mut existing = abs.as_path();
+        let mut missing = Vec::new();
+        while !existing.exists() {
+            let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                anyhow::bail!("Invalid path: {:?}", input);
+            };
+            missing.push(name);
+            existing = parent;
+        }
+        let mut resolved = clean_path(fs::canonicalize(existing)?);
+        resolved.extend(missing.iter().rev());
+
+        let s = resolved
             .strip_prefix(&canonical_root)
-            .or_else(|_| abs.strip_prefix(root))
-            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?;
-        let s = stripped.to_string_lossy().replace('\\', "/");
+            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?
+            .to_string_lossy()
+            .replace('\\', "/");
         let _ = safe_repo_path(&canonical_root, &s)?;
         s
     };
@@ -1525,6 +1540,25 @@ mod tests {
         let entries = load_index(&root).unwrap().entries;
         assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["dir-keep"]);
         assert!(cmd_add_in_repo(&root, vec![root.join("never-existed")]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The same repository reached by another spelling, as with Windows short
+    /// names (RUNNER~1) or a symlinked temp directory on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn add_stages_deletion_through_an_aliased_path() {
+        let root = make_repo("alias");
+        fs::write(root.join("a"), b"x").unwrap();
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        fs::remove_file(root.join("a")).unwrap();
+
+        let alias = root.with_extension("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        cmd_add_in_repo(&root, vec![alias.join("a")]).unwrap();
+
+        assert!(load_index(&root).unwrap().entries.is_empty());
+        let _ = fs::remove_file(&alias);
         let _ = fs::remove_dir_all(&root);
     }
 
