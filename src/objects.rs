@@ -208,11 +208,6 @@ impl Tree {
         }
     }
 
-    /// Returns true when the tree contains no entries.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Compute the deterministic SHA-256 hash of this tree's canonical JSON.
     pub fn hash(&self) -> Result<String> {
         // Sort keys so the hash is deterministic regardless of insertion order.

@@ -318,3 +318,24 @@ fn whoami_prints_deterministic_ed25519_pubkey() {
     assert!(key1.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(key1, key2);
 }
+#[test]
+fn deleting_every_file_can_be_committed() {
+    let repo = TempRepo::new("delete-all");
+    repo.run_ok(&["init"]);
+    repo.run_err(&["commit", "-m", "empty"]);
+
+    repo.write("a.txt", b"1");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "one"]);
+    repo.run_ok(&["branch", "keep"]);
+
+    fs::remove_file(repo.path().join("a.txt")).expect("failed to delete");
+    repo.run_ok(&["add", "./a.txt"]);
+    repo.run_ok(&["commit", "-m", "delete all"]);
+    repo.run_err(&["commit", "-m", "nothing"]);
+
+    repo.run_ok(&["checkout", "keep"]);
+    assert_eq!(repo.read("a.txt"), b"1");
+    repo.run_ok(&["checkout", "main"]);
+    assert!(!repo.path().join("a.txt").exists());
+}

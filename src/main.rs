@@ -341,9 +341,6 @@ fn cmd_commit(message: String) -> Result<()> {
 
     // Build and compare tree against HEAD before committing
     let tree = Tree::from_index(index);
-    if tree.is_empty() {
-        anyhow::bail!("No changes to commit");
-    }
     let head_tree = load_head_tree(&root)?;
     if tree.entries == head_tree {
         anyhow::bail!("No changes to commit");
@@ -517,8 +514,26 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             std::env::current_dir()?.join(path)
         };
 
-        let meta = fs::symlink_metadata(&abs_path)
-            .with_context(|| format!("Could not find path: {:?}", abs_path))?;
+        let meta = match fs::symlink_metadata(&abs_path) {
+            Ok(meta) => meta,
+            // A tracked path that is gone from disk: stage its deletion.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let rel = normalize_rel_path(&canonical_root, &abs_path)?;
+                let rel = rel.trim_end_matches('/');
+                let prefix = format!("{}/", rel);
+                let before = index.entries.len();
+                index
+                    .entries
+                    .retain(|k, _| k != rel && !k.starts_with(&prefix));
+                if index.entries.len() == before {
+                    anyhow::bail!("Could not find path: {:?}", abs_path);
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Could not read path: {:?}", abs_path))
+            }
+        };
         if meta.file_type().is_symlink() {
             anyhow::bail!("Refusing to add symlink: {:?}", abs_path);
         }
@@ -1486,6 +1501,25 @@ mod tests {
         assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["src/received/mine"]);
         let st = get_status(&root).unwrap();
         assert!(st.unstaged.is_empty() && st.untracked.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_stages_deleted_files_and_directories() {
+        let root = make_repo("deletions");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        for f in ["a", "dir/b", "dir-keep"] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+
+        fs::remove_file(root.join("a")).unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        cmd_add_in_repo(&root, vec![root.join("a"), root.join("dir")]).unwrap();
+
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["dir-keep"]);
+        assert!(cmd_add_in_repo(&root, vec![root.join("never-existed")]).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
