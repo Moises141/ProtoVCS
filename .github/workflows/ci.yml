@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, Dev-build]
+    branches: [main, Dev-build, trust-model]
   pull_request:
-    branches: [main, Dev-build]
+    branches: [main, Dev-build, trust-model]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
