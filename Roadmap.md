@@ -25,7 +25,7 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 ## Now
 
-- [ ] Record the executable bit (patch 4)
+- [x] Record the executable bit (patch 4)
 - [ ] Split `main.rs` into modules, with no change in behavior
 
 ## Milestone 1: new object format
