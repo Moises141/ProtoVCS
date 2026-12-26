@@ -1270,8 +1270,11 @@ async fn main() -> Result<()> {
             let filename = file
                 .file_name()
                 .context("Invalid filename")?
-                .to_string_lossy()
+                .to_str()
+                .context("Filename is not valid UTF-8")?
                 .to_string();
+            network::validate_filename(&filename)
+                .map_err(|e| anyhow::anyhow!("Cannot push {:?}: {}", filename, e))?;
 
             let client = reqwest::Client::new();
             let nonce_hex = fetch_challenge(&client, &address).await?;
@@ -1288,17 +1291,19 @@ async fn main() -> Result<()> {
                 content
             };
 
+            let body = network::encode_push_body(&filename, &content_to_send)
+                .map_err(|e| anyhow::anyhow!(e))?;
+
             let _ = check_http_response(
                 client
                     .post(format!("{}/push", address))
                     .header("Content-Type", "application/octet-stream")
                     .header("X-ProtoVCS-PubKey", &pub_key_hex)
-                    .header("X-ProtoVCS-Filename", &filename)
                     .header("X-ProtoVCS-Content-Hash", &content_hash)
                     .header("X-ProtoVCS-Nonce", &nonce_hex)
                     .header("X-ProtoVCS-Signature", &sig_hex)
-                    .header("Content-Length", content_to_send.len().to_string())
-                    .body(content_to_send)
+                    .header("Content-Length", body.len().to_string())
+                    .body(body)
                     .send()
                     .await?,
                 "Push",

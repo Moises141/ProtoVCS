@@ -57,16 +57,6 @@ pub struct JoinPayload {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct PushPayload {
-    pub pub_key: String,
-    pub filename: String,
-    pub content_hex: String,
-    pub sig_hex: String,
-    pub content_hash: String,
-    pub nonce_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct VotePayload {
     pub candidate: String,
     pub voter: String,
@@ -634,12 +624,12 @@ async fn push_binary_handler(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<String, HandlerError> {
-    if body.len() > MAX_BODY_BYTES {
+    let (filename, content) = decode_push_body(&body).map_err(HandlerError::bad_request)?;
+    if content.len() > MAX_BODY_BYTES {
         return Err(HandlerError::bad_request("payload too large"));
     }
 
     let pub_key = required_header(&headers, "x-protovcs-pubkey")?;
-    let filename = required_header(&headers, "x-protovcs-filename")?;
     let content_hash = required_header(&headers, "x-protovcs-content-hash")?;
     let nonce_hex = required_header(&headers, "x-protovcs-nonce")?;
     let sig_hex = required_header(&headers, "x-protovcs-signature")?;
@@ -667,13 +657,13 @@ async fn push_binary_handler(
         }
     }
 
-    // 2. Verify hash against raw body first
-    let actual = hex::encode(Sha256::digest(&body));
+    // 2. Verify hash against the file bytes first
+    let actual = hex::encode(Sha256::digest(content));
     if actual != content_hash.to_ascii_lowercase() {
         return Err(HandlerError::bad_request("content-hash mismatch"));
     }
 
-    // 3. Verify signature over raw header values so it matches what the client signed
+    // 3. Verify the signature over the exact name and hash the client signed
     verify_signed_nonce(
         &state,
         nonce_hex,
@@ -682,19 +672,17 @@ async fn push_binary_handler(
         &push_signing_bytes(nonce_hex, filename, content_hash),
     )?;
 
-    // 4. Sanitize and validate filename after signature verification
-    let safe_name = sanitize_filename(filename);
-    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
-        return Err(HandlerError::bad_request("Invalid filename"));
-    }
+    // 4. Validate the filename after signature verification
+    validate_filename(filename)
+        .map_err(|e| HandlerError::bad_request(format!("Invalid filename: {}", e)))?;
 
     // 5. Isolate each sender under received/<lowercase-pubkey>/ and write atomically
     let dest_dir = state.root.join("received").join(&pub_key_lower);
     fs::create_dir_all(&dest_dir).map_err(|e| HandlerError::internal(e.to_string()))?;
-    let dest = dest_dir.join(&safe_name);
-    write_file_atomic(&dest, &body).map_err(|e| HandlerError::internal(e.to_string()))?;
+    let dest = dest_dir.join(filename);
+    write_file_atomic(&dest, content).map_err(|e| HandlerError::internal(e.to_string()))?;
 
-    Ok(format!("Received {}", safe_name))
+    Ok(format!("Received {}", filename))
 }
 
 fn required_header<'a>(
@@ -744,8 +732,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        ".tmp-{}-{}",
         std::process::id(),
         seq
     );
@@ -773,55 +760,53 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_filename(filename: &str) -> String {
-    let cleaned: String = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| {
-            s.chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| "unnamed_file".to_string());
+const MAX_NAME_BYTES: usize = 255;
 
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let is_reserved = matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    );
-
-    if is_reserved {
-        format!("_{}", cleaned)
-    } else {
-        cleaned
+/// Accept a name exactly as sent, or reject it. Names are never rewritten, so
+/// two different files cannot silently end up as one.
+pub fn validate_filename(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("name is empty, '.' or '..'");
     }
+    if name.len() > MAX_NAME_BYTES {
+        return Err("name is longer than 255 bytes");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || "/\\<>:\"|?*".contains(c))
+    {
+        return Err("name contains a path separator or a reserved character");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("name ends with a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let numbered_device = stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9');
+    if numbered_device || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return Err("name is reserved on Windows");
+    }
+    Ok(())
+}
+
+/// Push body layout: [name length: u16 big-endian][UTF-8 name][file bytes]
+pub fn encode_push_body(name: &str, content: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let len = u16::try_from(name.len()).map_err(|_| "name is too long")?;
+    let mut body = Vec::with_capacity(2 + name.len() + content.len());
+    body.extend_from_slice(&len.to_be_bytes());
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(content);
+    Ok(body)
+}
+
+fn decode_push_body(body: &[u8]) -> Result<(&str, &[u8]), &'static str> {
+    let (len, rest) = body.split_first_chunk::<2>().ok_or("truncated push body")?;
+    let len = usize::from(u16::from_be_bytes(*len));
+    let (name, content) = rest.split_at_checked(len).ok_or("truncated push body")?;
+    let name = std::str::from_utf8(name).map_err(|_| "filename is not valid UTF-8")?;
+    Ok((name, content))
 }
 
 // --- Server startup ---
@@ -872,7 +857,7 @@ pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
             get(get_permissions_handler).post(permissions_handler),
         )
         .route("/push", post(push_binary_handler))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 2 + MAX_NAME_BYTES))
         .with_state(shared_state);
 
     let addr = format!("{}:{}", bind, port);
@@ -1075,11 +1060,21 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_filename_handles_windows_reserved_names() {
-        assert_eq!(sanitize_filename("CON"), "_CON");
-        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
-        assert_eq!(sanitize_filename("../COM1.log"), "_COM1.log");
-        assert_eq!(sanitize_filename("normal_file.rs"), "normal_file.rs");
+    fn filenames_are_kept_or_rejected() {
+        for ok in ["résumé.txt", "日本語.md", "a b (1).txt", "100%.txt", ".env"] {
+            assert!(validate_filename(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "..", "../x", "a\\b", "a:b", "CON", "nul.txt", "com1.log", "x.", "a\nb"] {
+            assert!(validate_filename(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn push_body_roundtrips_and_rejects_truncation() {
+        let body = encode_push_body("é.txt", b"data").unwrap();
+        assert_eq!(decode_push_body(&body), Ok(("é.txt", &b"data"[..])));
+        assert!(decode_push_body(&body[..4]).is_err());
+        assert!(decode_push_body(&[0]).is_err());
     }
 
     #[tokio::test]

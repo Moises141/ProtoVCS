@@ -257,12 +257,18 @@ fn send_signed_binary_push(
 
     let headers = [
         ("x-protovcs-pubkey", pub_key.as_str()),
-        ("x-protovcs-filename", filename),
         ("x-protovcs-content-hash", content_hash.as_str()),
         ("x-protovcs-nonce", nonce.as_str()),
         ("x-protovcs-signature", sig_hex.as_str()),
     ];
-    raw_http_binary(port, "POST", "/push", &headers, content)
+    raw_http_binary(port, "POST", "/push", &headers, &push_body(filename, content))
+}
+
+fn push_body(filename: &str, content: &[u8]) -> Vec<u8> {
+    let mut body = (filename.len() as u16).to_be_bytes().to_vec();
+    body.extend_from_slice(filename.as_bytes());
+    body.extend_from_slice(content);
+    body
 }
 
 fn fetch_challenge(port: u16) -> String {
@@ -366,6 +372,26 @@ fn push_tamper_rejected_and_not_written() {
 }
 
 #[test]
+fn push_keeps_non_ascii_and_spaced_names() {
+    let host = TempNode::new("push-names-host");
+    let peer = TempNode::new("push-names-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    peer.run_ok(&["join", &addr]);
+    let peer_pub = hex::encode(peer.load_signing_key().verifying_key().to_bytes());
+    let dir = host.path().join("received").join(peer_pub);
+
+    let long = "n".repeat(250);
+    for name in ["résumé.txt", "日本語.md", "100%.txt", "a b.txt", "a_b.txt", &long] {
+        let file = peer.write(name, name.as_bytes());
+        peer.run_ok(&["push", file.to_str().unwrap(), &addr]);
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), name.as_bytes());
+    }
+}
+
+#[test]
 fn push_forged_signature_rejected() {
     let host = TempNode::new("push-forged-host");
     let peer = TempNode::new("push-forged-peer");
@@ -390,14 +416,20 @@ fn push_forged_signature_rejected() {
 
     let headers = [
         ("x-protovcs-pubkey", peer_pub.as_str()),
-        ("x-protovcs-filename", "forged.txt"),
         ("x-protovcs-content-hash", content_hash.as_str()),
         ("x-protovcs-nonce", nonce.as_str()),
         ("x-protovcs-signature", forged_sig.as_str()),
     ];
 
     let (code, body) =
-        raw_http_binary(server.port, "POST", "/push", &headers, content).unwrap();
+        raw_http_binary(
+            server.port,
+            "POST",
+            "/push",
+            &headers,
+            &push_body("forged.txt", content),
+        )
+        .unwrap();
     assert_eq!(code, 401, "expected 401 Unauthorized, got {}: {}", code, body);
     assert!(!host.path().join("received/forged.txt").exists());
     assert!(!host
@@ -419,7 +451,7 @@ fn push_path_traversal_does_not_escape_received_dir() {
     peer.run_ok(&["join", &addr]);
 
     let peer_key = peer.load_signing_key();
-    let (_code, _body) = send_signed_binary_push(
+    let (code, body) = send_signed_binary_push(
         server.port,
         &peer_key,
         "../../escaped.txt",
@@ -427,7 +459,7 @@ fn push_path_traversal_does_not_escape_received_dir() {
     )
     .unwrap();
 
-    // Regardless of whether the server rejects or sanitizes, nothing may escape `received/`.
+    assert_eq!(code, 400, "expected rejection, got {}: {}", code, body);
     assert!(!host.path().join("escaped.txt").exists());
     if let Some(parent) = host.path().parent() {
         assert!(!parent.join("escaped.txt").exists());
