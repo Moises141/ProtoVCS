@@ -7,6 +7,12 @@ use std::path::Path;
 use walkdir::WalkDir;
 use crate::objects::{hash_file, read_verified_commit, read_verified_tree, resolve_head, Index};
 
+/// True if any component is VCS metadata. Case-insensitive for Windows and macOS.
+pub fn is_protected_path(rel: &str) -> bool {
+    rel.split(['/', '\\'])
+        .any(|c| c.eq_ignore_ascii_case(".protovcs") || c.eq_ignore_ascii_case(".git"))
+}
+
 #[derive(Debug, Default)]
 pub struct Status {
     pub staged: Vec<Change>,
@@ -90,7 +96,7 @@ fn scan_working_tree(
         if index.contains_key(&rel_path) {
             let hash = hash_file(entry.path())?;
             tracked_hashes.insert(rel_path, hash);
-        } else {
+        } else if !is_protected_path(&rel_path) {
             // Files removed from the index but still on disk are untracked,
             // including staged deletions. No need to read or hash them.
             untracked.push(rel_path);

@@ -20,7 +20,7 @@ use objects::{
     object_path, read_verified_commit, read_verified_tree, resolve_head, validate_branch_name,
     Commit, Index, Tree,
 };
-use status::get_status;
+use status::{get_status, is_protected_path};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -497,6 +497,9 @@ fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &mut Index) 
         .to_string_lossy()
         .replace('\\', "/");
     validate_rel_path(&rel_path)?;
+    if is_protected_path(&rel_path) {
+        anyhow::bail!("Refusing to stage repository metadata: {:?}", rel_path);
+    }
     let hash = store_blob(root, file)?;
     index.entries.insert(rel_path.clone(), hash);
     Ok(rel_path)
@@ -525,7 +528,10 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
                 .with_context(|| format!("Could not find path: {:?}", abs_path))?,
         );
 
-        if canonical == protovcs_dir || canonical.starts_with(&protovcs_dir) {
+        let inside_metadata = canonical
+            .strip_prefix(&canonical_root)
+            .is_ok_and(|rel| is_protected_path(&rel.to_string_lossy()));
+        if inside_metadata {
             continue;
         }
         if !canonical.starts_with(&canonical_root) {
@@ -545,7 +551,9 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             let mut seen = HashSet::new();
             for entry_res in WalkDir::new(&canonical)
                 .into_iter()
-                .filter_entry(|e| e.path() != protovcs_dir)
+                .filter_entry(|e| {
+                    e.depth() == 0 || !is_protected_path(&e.file_name().to_string_lossy())
+                })
             {
                 let entry = entry_res.with_context(|| {
                     format!("Failed while traversing directory {:?}", canonical)
@@ -576,6 +584,9 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             stage_file(&canonical_root, &protovcs_dir, &canonical, &mut index)?;
         }
     }
+
+    // Untrack metadata staged by earlier versions. The files stay on disk.
+    index.entries.retain(|k, _| !is_protected_path(k));
 
     save_index(&canonical_root, &index)?;
     Ok(())
@@ -649,6 +660,9 @@ fn cmd_restore_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
     for path in paths {
         let rel = normalize_rel_path(root, &path)?;
+        if is_protected_path(&rel) {
+            anyhow::bail!("Refusing to overwrite repository metadata: {}", rel);
+        }
         let target_path = safe_repo_path(root, &rel)?;
         let hash = index
             .entries
@@ -785,7 +799,7 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
     // 4. Validate every filesystem path (no traversal, no symlinks) and pre-read + verify all target blobs.
     let mut old_paths = Vec::new();
     for old_rel in old_tree.keys() {
-        if !target_tree.contains_key(old_rel) {
+        if !target_tree.contains_key(old_rel) && !is_protected_path(old_rel) {
             let full = safe_repo_path(&canonical_root, old_rel)?;
             old_paths.push(full);
         }
@@ -793,6 +807,12 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
 
     let mut prepared_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(target_tree.len());
     for (rel_path, hash) in &target_tree {
+        if is_protected_path(rel_path) {
+            anyhow::bail!(
+                "Checkout aborted: target commit contains repository metadata '{}'",
+                rel_path
+            );
+        }
         let dest = safe_repo_path(&canonical_root, rel_path)?;
         if dest.is_dir() {
             // Only allowed if every file underneath belongs to old_tree (checked via untracked above).
@@ -1423,6 +1443,29 @@ mod tests {
         fs::write(root.join(".protovcs/refs/heads/broken"), "not-a-sha256").unwrap();
         let err = cmd_checkout_in_repo(&root, "broken").unwrap_err();
         assert!(err.to_string().contains("Corrupt branch reference"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_skips_nested_metadata_and_untracks_old_entries() {
+        let root = make_repo("nested-metadata");
+        for dir in ["sub/.protovcs", ".git", "sub/.git"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("sub/.protovcs/identity.key"), b"secret").unwrap();
+        fs::write(root.join(".git/config"), b"git").unwrap();
+        fs::write(root.join("sub/.git/config"), b"git").unwrap();
+        fs::write(root.join("sub/ok.txt"), b"ok").unwrap();
+
+        let mut old = Index::default();
+        old.entries.insert("sub/.protovcs/identity.key".into(), "0".repeat(64));
+        save_index(&root, &old).unwrap();
+
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["sub/ok.txt"]);
+        assert!(root.join("sub/.protovcs/identity.key").exists());
+        assert!(get_status(&root).unwrap().untracked.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

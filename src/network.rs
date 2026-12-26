@@ -185,8 +185,25 @@ impl NetworkRegistry {
         }
         let file = fs::File::open(&path)
             .with_context(|| format!("Failed to open registry at {:?}", path))?;
-        serde_json::from_reader(file)
-            .with_context(|| format!("Corrupt registry JSON at {:?}", path))
+        let mut registry: Self = serde_json::from_reader(file)
+            .with_context(|| format!("Corrupt registry JSON at {:?}", path))?;
+        registry.drop_non_canonical_keys();
+        Ok(registry)
+    }
+
+    /// Remove alias identities and undo promotions that depended on their votes.
+    fn drop_non_canonical_keys(&mut self) {
+        self.nodes.retain(|key, _| is_canonical_pubkey(key));
+        self.votes.retain(|key, _| is_canonical_pubkey(key));
+        for voters in self.votes.values_mut() {
+            voters.retain(|key| is_canonical_pubkey(key));
+        }
+        for (key, node) in &mut self.nodes {
+            let count = self.votes.get(key).map_or(0, HashSet::len);
+            if node.role == NodeRole::Gate && count < 2 {
+                node.role = NodeRole::Member;
+            }
+        }
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
@@ -692,7 +709,18 @@ fn required_header<'a>(
 
 // --- Helper functions ---
 
+/// One key must have exactly one spelling, or it can register as several nodes.
+fn is_canonical_pubkey(pub_key: &str) -> bool {
+    pub_key.len() == 64
+        && pub_key
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn decode_pubkey(pub_key: &str) -> Result<VerifyingKey, String> {
+    if !is_canonical_pubkey(pub_key) {
+        return Err("Pubkey must be 64 lowercase hex characters".to_string());
+    }
     let bytes = hex::decode(pub_key).map_err(|_| "Invalid pubkey hex".to_string())?;
     let array: [u8; 32] = bytes
         .try_into()
@@ -900,6 +928,33 @@ mod tests {
         fs::write(dir.join(".protovcs/registry.json"), "{not valid json").unwrap();
         assert!(NetworkRegistry::load(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_key_alias_is_rejected_and_cleaned_up() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let lower = hex::encode(key.verifying_key().to_bytes());
+        let upper = lower.to_ascii_uppercase();
+        assert!(decode_pubkey(&lower).is_ok());
+        assert!(decode_pubkey(&upper).is_err());
+
+        let mut registry = NetworkRegistry::default();
+        for k in [&lower, &upper] {
+            let info = NodeInfo {
+                pub_key: k.clone(),
+                role: NodeRole::Gate,
+                address: "x".into(),
+                permissions: Permissions::default(),
+            };
+            registry.nodes.insert(k.clone(), info);
+        }
+        registry
+            .votes
+            .insert(lower.clone(), HashSet::from([upper.clone()]));
+        registry.drop_non_canonical_keys();
+
+        assert_eq!(registry.nodes.len(), 1);
+        assert_eq!(registry.nodes[&lower].role, NodeRole::Member);
     }
 
     #[test]
