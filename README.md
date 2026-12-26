@@ -7,7 +7,7 @@ ProtoVCS is an experimental decentralized version control system (VCS) built in 
 - **Cryptographic Identities:** Every node generates a unique Ed25519 keypair (`.protovcs/identity.key`) for signing commits, pushes, votes, permissions, join, and shutdown requests.
 - **Git-Like Local Workflow:** `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, and `checkout` backed by content-addressed SHA-256 blobs, trees, and commits.
 - **Hardened Object & Working-Tree Handling:** Atomic temp-file writes, strict 64-character SHA-256 hash validation, commit/tree hash and signature checks, path-traversal and symlink guards, untracked-file collision checks during `checkout`, and cycle detection during `log`.
-- **Peer Networking & Security Controls:** Axum HTTP node server bound to `127.0.0.1` by default, nonce-based signed requests for `/join`, `/vote`, `/permissions`, `/push`, and `/shutdown` (expired challenge pruning and replay rejection), HTTP 4xx responses for auth failures, role-gated permissions and shutdown, self-vote and unregistered-candidate guards, body-size limits (16 MiB), Windows reserved-filename sanitization, and SHA-256 tamper detection on `/push`.
+- **Peer Networking & Security Controls:** Axum HTTP node server bound to `127.0.0.1` by default, nonce-based signed requests for `/join`, `/vote`, `/permissions`, `/push`, and `/shutdown` (expired challenge pruning and replay rejection), HTTP 4xx responses for auth failures, role-gated permissions and shutdown, self-vote and unregistered-candidate guards, body-size limits (16 MiB), rejection of unsafe or Windows-reserved filenames, and SHA-256 tamper detection on `/push`.
 - **Cross-Platform Rust Tests:** Unit and end-to-end integration test suites under `src/` and `tests/` that run identically on Windows, Linux, and macOS via `cargo test`.
 
 ## Project Structure
@@ -68,6 +68,21 @@ The compiled binary will be available at `target/release/ProtoVCS` (or `target\r
 ./target/release/ProtoVCS branch feature
 ./target/release/ProtoVCS checkout feature
 ```
+
+## Excluded Paths
+
+ProtoVCS never stages these:
+
+- `.protovcs/` and `.git/`, at any depth
+- `received/` in the repository root, where files pushed by peers are stored
+
+`restore` and `checkout` refuse to write them. If an earlier version staged any of these, run `add .` and then `commit` to untrack them. The files stay on disk. Commits that already contain them cannot be checked out.
+
+## File Modes
+
+On Linux and macOS, ProtoVCS records each file's executable bit. A `chmod` on its own counts as a change. On Windows the recorded bit is kept as it is.
+
+Commits made before this feature have no modes. After upgrading, scripts that are executable show as modified until you run `add .` and `commit`.
 
 ## Networking Usage
 

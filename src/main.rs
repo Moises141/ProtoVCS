@@ -5,7 +5,7 @@ mod log;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -17,10 +17,10 @@ use chrono::Utc;
 use walkdir::WalkDir;
 
 use objects::{
-    object_path, read_verified_commit, read_verified_tree, resolve_head, validate_branch_name,
+    object_path, read_verified_commit, read_verified_tree, resolve_head, set_executable, is_executable, validate_branch_name,
     Commit, Index, Tree,
 };
-use status::get_status;
+use status::{get_status, is_excluded_path};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -40,7 +40,11 @@ enum Commands {
         #[arg(short = 'm', long = "message")]
         message: String,
     },
-    Status,
+    Status {
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Unstage file(s) from the index (restore index entry to HEAD)
     Reset {
         paths: Vec<PathBuf>,
@@ -52,6 +56,9 @@ enum Commands {
     /// List branches or create a new branch at HEAD
     Branch {
         name: Option<String>,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Switch to an existing branch or commit (detached HEAD)
     Checkout {
@@ -61,6 +68,14 @@ enum Commands {
         /// Show a one-line summary per commit
         #[arg(short = '1', long = "oneline")]
         oneline: bool,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a commit's signature, tree hash, and referenced blobs
+    Verify {
+        /// Commit hash to verify (full 64-char SHA-256)
+        commit: String,
     },
     Serve {
         #[arg(default_value = "3333")]
@@ -127,6 +142,13 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .open(&tmp_path)?;
         tmp_file.write_all(bytes)?;
+        // Replacing a file must not reset its permissions.
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.is_file() {
+                tmp_file.set_permissions(meta.permissions())?;
+            }
+        }
         tmp_file.sync_all()?;
         Ok(())
     })();
@@ -326,15 +348,12 @@ fn cmd_commit(message: String) -> Result<()> {
 
     // Build and compare tree against HEAD before committing
     let tree = Tree::from_index(index);
-    if tree.is_empty() {
-        anyhow::bail!("No changes to commit");
-    }
     let head_tree = load_head_tree(&root)?;
-    if tree.entries == head_tree {
+    if tree.entries == head_tree.entries && tree.executable == head_tree.executable {
         anyhow::bail!("No changes to commit");
     }
 
-    let tree_hash = tree.hash();
+    let tree_hash = tree.hash()?;
     tree.store(&root)?;
     println!("Created tree {}", tree_hash);
 
@@ -374,6 +393,30 @@ fn cmd_commit(message: String) -> Result<()> {
     // Keep .protovcs/index intact so `proto status` reports a clean working tree.
     let short_hash = commit_hash.get(..8).unwrap_or(&commit_hash);
     println!("[{}] {}", short_hash, message);
+    Ok(())
+}
+
+
+fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
+    let commit = read_verified_commit(root, commit_hash)
+        .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
+
+    // Signature already verified by read_verified_commit
+    println!("Signature valid for author {}", commit.author);
+
+    // Verify tree hash
+    let tree = read_verified_tree(root, &commit.tree)
+        .with_context(|| format!("Failed to load or verify tree {}", commit.tree))?;
+    println!("Tree {} verified", commit.tree);
+
+    // Verify every blob referenced by the tree
+    for (path, blob_hash) in &tree.entries {
+        let _bytes = read_verified_blob(root, blob_hash)
+            .with_context(|| format!("Failed to verify blob {} for path {}", blob_hash, path))?;
+        println!("  blob {} ({}) ok", blob_hash, path);
+    }
+
+    println!("Commit {} is valid.", commit_hash);
     Ok(())
 }
 
@@ -419,11 +462,26 @@ fn normalize_rel_path(root: &Path, input: &Path) -> Result<String> {
             .to_string_lossy()
             .replace('\\', "/")
     } else {
-        let stripped = abs
+        // A missing path cannot be canonicalized, so resolve its closest
+        // existing parent and re-attach the rest. This keeps both sides of the
+        // prefix check in the same spelling.
+        let mut existing = abs.as_path();
+        let mut missing = Vec::new();
+        while !existing.exists() {
+            let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                anyhow::bail!("Invalid path: {:?}", input);
+            };
+            missing.push(name);
+            existing = parent;
+        }
+        let mut resolved = clean_path(fs::canonicalize(existing)?);
+        resolved.extend(missing.iter().rev());
+
+        let s = resolved
             .strip_prefix(&canonical_root)
-            .or_else(|_| abs.strip_prefix(root))
-            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?;
-        let s = stripped.to_string_lossy().replace('\\', "/");
+            .with_context(|| format!("Path {:?} is outside repository {:?}", input, root))?
+            .to_string_lossy()
+            .replace('\\', "/");
         let _ = safe_repo_path(&canonical_root, &s)?;
         s
     };
@@ -458,8 +516,19 @@ fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &mut Index) 
         .to_string_lossy()
         .replace('\\', "/");
     validate_rel_path(&rel_path)?;
+    if is_excluded_path(&rel_path) {
+        anyhow::bail!("Refusing to stage excluded path: {:?}", rel_path);
+    }
     let hash = store_blob(root, file)?;
     index.entries.insert(rel_path.clone(), hash);
+    // Without Unix permissions, keep whatever mode is already recorded.
+    if cfg!(unix) {
+        if is_executable(&meta) {
+            index.executable.insert(rel_path.clone());
+        } else {
+            index.executable.remove(&rel_path);
+        }
+    }
     Ok(rel_path)
 }
 
@@ -475,8 +544,26 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             std::env::current_dir()?.join(path)
         };
 
-        let meta = fs::symlink_metadata(&abs_path)
-            .with_context(|| format!("Could not find path: {:?}", abs_path))?;
+        let meta = match fs::symlink_metadata(&abs_path) {
+            Ok(meta) => meta,
+            // A tracked path that is gone from disk: stage its deletion.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let rel = normalize_rel_path(&canonical_root, &abs_path)?;
+                let rel = rel.trim_end_matches('/');
+                let prefix = format!("{}/", rel);
+                let before = index.entries.len();
+                index
+                    .entries
+                    .retain(|k, _| k != rel && !k.starts_with(&prefix));
+                if index.entries.len() == before {
+                    anyhow::bail!("Could not find path: {:?}", abs_path);
+                }
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Could not read path: {:?}", abs_path))
+            }
+        };
         if meta.file_type().is_symlink() {
             anyhow::bail!("Refusing to add symlink: {:?}", abs_path);
         }
@@ -486,7 +573,10 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
                 .with_context(|| format!("Could not find path: {:?}", abs_path))?,
         );
 
-        if canonical == protovcs_dir || canonical.starts_with(&protovcs_dir) {
+        let excluded = canonical
+            .strip_prefix(&canonical_root)
+            .is_ok_and(|rel| is_excluded_path(&rel.to_string_lossy()));
+        if excluded {
             continue;
         }
         if !canonical.starts_with(&canonical_root) {
@@ -506,7 +596,11 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             let mut seen = HashSet::new();
             for entry_res in WalkDir::new(&canonical)
                 .into_iter()
-                .filter_entry(|e| e.path() != protovcs_dir)
+                .filter_entry(|e| {
+                    e.path()
+                        .strip_prefix(&canonical_root)
+                        .map_or(true, |rel| !is_excluded_path(&rel.to_string_lossy()))
+                })
             {
                 let entry = entry_res.with_context(|| {
                     format!("Failed while traversing directory {:?}", canonical)
@@ -538,6 +632,11 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
         }
     }
 
+    // Untrack excluded paths staged by earlier versions. The files stay on disk.
+    index.entries.retain(|k, _| !is_excluded_path(k));
+    let entries = &index.entries;
+    index.executable.retain(|p| entries.contains_key(p));
+
     save_index(&canonical_root, &index)?;
     Ok(())
 }
@@ -549,7 +648,7 @@ fn cmd_add(paths: Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn load_tree_entries(root: &Path, commit_hash: &str) -> Result<HashMap<String, String>> {
+fn load_tree(root: &Path, commit_hash: &str) -> Result<Tree> {
     let commit = read_verified_commit(root, commit_hash)?;
     let tree = read_verified_tree(root, &commit.tree)?;
 
@@ -557,14 +656,14 @@ fn load_tree_entries(root: &Path, commit_hash: &str) -> Result<HashMap<String, S
         validate_rel_path(rel_path)?;
         let _ = object_path(root, blob_hash)?;
     }
-    Ok(tree.entries)
+    Ok(tree)
 }
 
-fn load_head_tree(root: &Path) -> Result<HashMap<String, String>> {
+fn load_head_tree(root: &Path) -> Result<Tree> {
     let (Some(commit_hash), _) = resolve_head(root)? else {
-        return Ok(HashMap::new());
+        return Ok(Tree::default());
     };
-    load_tree_entries(root, &commit_hash)
+    load_tree(root, &commit_hash)
 }
 
 fn prune_empty_parents(root: &Path, start: &Path) {
@@ -589,10 +688,15 @@ fn cmd_reset_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
     for path in paths {
         let rel = normalize_rel_path(root, &path)?;
-        if let Some(head_hash) = head_tree.get(&rel) {
+        if let Some(head_hash) = head_tree.entries.get(&rel) {
             index.entries.insert(rel.clone(), head_hash.clone());
         } else {
             index.entries.remove(&rel);
+        }
+        if head_tree.executable.contains(&rel) {
+            index.executable.insert(rel.clone());
+        } else {
+            index.executable.remove(&rel);
         }
         println!("Unstaged: {}", rel);
     }
@@ -610,21 +714,26 @@ fn cmd_restore_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
     for path in paths {
         let rel = normalize_rel_path(root, &path)?;
+        if is_excluded_path(&rel) {
+            anyhow::bail!("Refusing to overwrite excluded path: {}", rel);
+        }
         let target_path = safe_repo_path(root, &rel)?;
-        let hash = index
-            .entries
-            .get(&rel)
-            .or_else(|| head_tree.get(&rel))
-            .ok_or_else(|| anyhow::anyhow!("Path not tracked in index or HEAD: {}", rel))?;
+        // Content and mode both come from the index if tracked there, else HEAD.
+        let (hash, executable) = match (index.entries.get(&rel), head_tree.entries.get(&rel)) {
+            (Some(hash), _) => (hash, index.executable.contains(&rel)),
+            (None, Some(hash)) => (hash, head_tree.executable.contains(&rel)),
+            (None, None) => anyhow::bail!("Path not tracked in index or HEAD: {}", rel),
+        };
 
         let bytes = read_verified_blob(root, hash)?;
         write_file_atomic(&target_path, &bytes)?;
+        set_executable(&target_path, executable)?;
         println!("Restored: {}", rel);
     }
     Ok(())
 }
 
-fn cmd_branch_in_repo(root: &Path, name: Option<String>) -> Result<()> {
+fn cmd_branch_in_repo(root: &Path, name: Option<String>, json: bool) -> Result<()> {
     let heads_dir = root.join(".protovcs/refs/heads");
     fs::create_dir_all(&heads_dir)?;
     let (head_hash, current_branch) = resolve_head(root)?;
@@ -641,6 +750,17 @@ fn cmd_branch_in_repo(root: &Path, name: Option<String>) -> Result<()> {
                 }
             }
             branches.sort();
+            if json {
+                let current = current_branch.clone();
+                let detached = current.is_none();
+                let payload = serde_json::json!({
+                    "current": current,
+                    "detached": detached,
+                    "branches": branches
+                });
+                println!("{}", serde_json::to_string(&payload)?);
+                return Ok(());
+            }
             if branches.is_empty() {
                 println!("No branches yet.");
                 return Ok(());
@@ -717,11 +837,11 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
 
     // 2. Load & validate old tree and target tree (all paths & hash formats).
     let old_tree = load_head_tree(&canonical_root)?;
-    let target_tree = load_tree_entries(&canonical_root, &target_commit)?;
+    let target_tree = load_tree(&canonical_root, &target_commit)?;
 
     // 3. Detect untracked-file collisions (including file/directory conflicts).
     for untracked in &st.untracked {
-        for target_rel in target_tree.keys() {
+        for target_rel in target_tree.entries.keys() {
             if paths_conflict_file_dir(untracked, target_rel) {
                 anyhow::bail!(
                     "Checkout aborted: untracked file '{}' would be overwritten by '{}'",
@@ -734,15 +854,21 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
 
     // 4. Validate every filesystem path (no traversal, no symlinks) and pre-read + verify all target blobs.
     let mut old_paths = Vec::new();
-    for old_rel in old_tree.keys() {
-        if !target_tree.contains_key(old_rel) {
+    for old_rel in old_tree.entries.keys() {
+        if !target_tree.entries.contains_key(old_rel) && !is_excluded_path(old_rel) {
             let full = safe_repo_path(&canonical_root, old_rel)?;
             old_paths.push(full);
         }
     }
 
-    let mut prepared_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(target_tree.len());
-    for (rel_path, hash) in &target_tree {
+    let mut prepared_writes: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
+    for (rel_path, hash) in &target_tree.entries {
+        if is_excluded_path(rel_path) {
+            anyhow::bail!(
+                "Checkout aborted: target commit contains excluded path '{}'",
+                rel_path
+            );
+        }
         let dest = safe_repo_path(&canonical_root, rel_path)?;
         if dest.is_dir() {
             // Only allowed if every file underneath belongs to old_tree (checked via untracked above).
@@ -757,13 +883,21 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
                 );
             }
         }
+        let executable = target_tree.executable.contains(rel_path);
+        // Leave unchanged files alone, so their permissions and timestamps survive.
+        if dest.is_file()
+            && old_tree.entries.get(rel_path) == Some(hash)
+            && old_tree.executable.contains(rel_path) == executable
+        {
+            continue;
+        }
         let bytes = read_verified_blob(&canonical_root, hash)?;
-        prepared_writes.push((dest, bytes));
+        prepared_writes.push((dest, bytes, executable));
     }
 
     // 5. Snapshot files, directories, index, and HEAD so a failed checkout can be rolled back.
     enum PathBackup {
-        File(PathBuf, Vec<u8>),
+        File(PathBuf, Vec<u8>, fs::Permissions),
         Missing(PathBuf),
         Directory(PathBuf),
     }
@@ -775,7 +909,8 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
             return Ok(());
         }
         if path.is_file() {
-            backups.push(PathBackup::File(path.to_path_buf(), fs::read(path)?));
+            let perms = fs::metadata(path)?.permissions();
+            backups.push(PathBackup::File(path.to_path_buf(), fs::read(path)?, perms));
         } else if path.is_dir() {
             backups.push(PathBackup::Directory(path.to_path_buf()));
         } else {
@@ -787,7 +922,7 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
     for old_path in &old_paths {
         snapshot_path(old_path)?;
     }
-    for (dest, _) in &prepared_writes {
+    for (dest, _, _) in &prepared_writes {
         snapshot_path(dest)?;
     }
 
@@ -806,16 +941,18 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
         }
 
         // Write all target files.
-        for (dest, bytes) in &prepared_writes {
+        for (dest, bytes, executable) in &prepared_writes {
             if dest.is_dir() {
                 fs::remove_dir(dest)?;
             }
             write_file_atomic(dest, bytes)?;
+            set_executable(dest, *executable)?;
         }
 
         // Update index and HEAD only after filesystem writes succeed.
         let new_index = Index {
-            entries: target_tree,
+            entries: target_tree.entries,
+            executable: target_tree.executable,
         };
         save_index(&canonical_root, &new_index)?;
         write_file_atomic(&head_path, new_head.as_bytes())?;
@@ -825,11 +962,12 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
     if let Err(err) = apply_res {
         for backup in backups.into_iter().rev() {
             match backup {
-                PathBackup::File(path, bytes) => {
+                PathBackup::File(path, bytes, perms) => {
                     if path.is_dir() {
                         let _ = fs::remove_dir(&path);
                     }
                     let _ = write_file_atomic(&path, &bytes);
+                    let _ = fs::set_permissions(&path, perms);
                 }
                 PathBackup::Missing(path) => {
                     if path.is_file() {
@@ -890,23 +1028,60 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_restore_in_repo(&root, paths)
         }
-        Commands::Branch { name } => {
+        Commands::Branch { name, json } => {
             let root = find_repo_root()?;
-            cmd_branch_in_repo(&root, name)
+            cmd_branch_in_repo(&root, name, json)
         }
         Commands::Checkout { target } => {
             let root = find_repo_root()?;
             cmd_checkout_in_repo(&root, &target)
         }
-        Commands::Log { oneline } => {
+        Commands::Log { oneline, json } => {
             let root = find_repo_root()?;
             let entries = log::get_log(&root)?;
-            log::print_log(&entries, oneline);
+            if json {
+                log::print_log_json(&entries)?;
+            } else {
+                log::print_log(&entries, oneline);
+            }
             Ok(())
         }
-        Commands::Status => {
+        Commands::Verify { commit } => {
+            let root = find_repo_root()?;
+            cmd_verify(&root, &commit)
+        }
+        Commands::Status { json } => {
             let root = find_repo_root()
                 .context("Must be inside a ProtoVCS repository to run status")?;
+
+            if json {
+                let status = get_status(&root)?;
+                let (_head_hash, branch_opt) = resolve_head(&root)?;
+                let detached = branch_opt.is_none();
+                let to_change = |c: &status::Change| {
+                    let change = match c.change_type {
+                        status::ChangeType::New => "new",
+                        status::ChangeType::Modified => "modified",
+                        status::ChangeType::Deleted => "deleted",
+                    };
+                    serde_json::json!({"path": c.path, "change": change})
+                };
+                let mut staged: Vec<_> = status.staged.iter().map(to_change).collect();
+                let mut unstaged: Vec<_> = status.unstaged.iter().map(to_change).collect();
+                staged.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+                unstaged.sort_by(|a, b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+                let mut untracked = status.untracked.clone();
+                untracked.sort();
+                let payload = serde_json::json!({
+                    "branch": branch_opt,
+                    "detached": detached,
+                    "staged": staged,
+                    "unstaged": unstaged,
+                    "untracked": untracked
+                });
+                println!("{}", serde_json::to_string(&payload)?);
+                return Ok(());
+            }
 
             let (head_hash, branch_opt) = resolve_head(&root)?;
             match (branch_opt, head_hash) {
@@ -1146,8 +1321,11 @@ async fn main() -> Result<()> {
             let filename = file
                 .file_name()
                 .context("Invalid filename")?
-                .to_string_lossy()
+                .to_str()
+                .context("Filename is not valid UTF-8")?
                 .to_string();
+            network::validate_filename(&filename)
+                .map_err(|e| anyhow::anyhow!("Cannot push {:?}: {}", filename, e))?;
 
             let client = reqwest::Client::new();
             let nonce_hex = fetch_challenge(&client, &address).await?;
@@ -1164,19 +1342,19 @@ async fn main() -> Result<()> {
                 content
             };
 
-            let payload = network::PushPayload {
-                pub_key: pub_key_hex,
-                filename,
-                content_hex: hex::encode(&content_to_send),
-                sig_hex,
-                content_hash,
-                nonce_hex,
-            };
+            let body = network::encode_push_body(&filename, &content_to_send)
+                .map_err(|e| anyhow::anyhow!(e))?;
 
             let _ = check_http_response(
                 client
                     .post(format!("{}/push", address))
-                    .json(&payload)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-ProtoVCS-PubKey", &pub_key_hex)
+                    .header("X-ProtoVCS-Content-Hash", &content_hash)
+                    .header("X-ProtoVCS-Nonce", &nonce_hex)
+                    .header("X-ProtoVCS-Signature", &sig_hex)
+                    .header("Content-Length", body.len().to_string())
+                    .body(body)
                     .send()
                     .await?,
                 "Push",
@@ -1251,7 +1429,7 @@ mod tests {
     fn checkout_blocks_untracked_file_overwrite() {
         let root = make_repo("untracked-collision");
         let c1 = commit_snapshot(&root, &[("a.txt", b"v1")], "c1");
-        cmd_branch_in_repo(&root, Some("feature".into())).unwrap();
+        cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
         let _c2 = commit_snapshot(&root, &[("a.txt", b"v1"), ("b.txt", b"tracked")], "c2");
 
         cmd_checkout_in_repo(&root, "feature").unwrap();
@@ -1269,7 +1447,7 @@ mod tests {
     fn checkout_handles_file_dir_transition() {
         let root = make_repo("file-dir");
         let _c1 = commit_snapshot(&root, &[("item", b"file-contents")], "file");
-        cmd_branch_in_repo(&root, Some("with-dir".into())).unwrap();
+        cmd_branch_in_repo(&root, Some("with-dir".into()), false).unwrap();
         cmd_checkout_in_repo(&root, "with-dir").unwrap();
 
         fs::remove_file(root.join("item")).unwrap();
@@ -1342,6 +1520,85 @@ mod tests {
     }
 
     #[test]
+    fn add_skips_nested_metadata_and_untracks_old_entries() {
+        let root = make_repo("nested-metadata");
+        for dir in ["sub/.protovcs", ".git", "sub/.git"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("sub/.protovcs/identity.key"), b"secret").unwrap();
+        fs::write(root.join(".git/config"), b"git").unwrap();
+        fs::write(root.join("sub/.git/config"), b"git").unwrap();
+        fs::write(root.join("sub/ok.txt"), b"ok").unwrap();
+
+        let mut old = Index::default();
+        old.entries.insert("sub/.protovcs/identity.key".into(), "0".repeat(64));
+        save_index(&root, &old).unwrap();
+
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["sub/ok.txt"]);
+        assert!(root.join("sub/.protovcs/identity.key").exists());
+        assert!(get_status(&root).unwrap().untracked.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_and_status_both_ignore_received() {
+        let root = make_repo("received");
+        fs::create_dir_all(root.join("received/peer")).unwrap();
+        fs::create_dir_all(root.join("src/received")).unwrap();
+        fs::write(root.join("received/peer/f"), b"pushed").unwrap();
+        fs::write(root.join("src/received/mine"), b"mine").unwrap();
+
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        cmd_add_in_repo(&root, vec![root.join("received")]).unwrap();
+
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["src/received/mine"]);
+        let st = get_status(&root).unwrap();
+        assert!(st.unstaged.is_empty() && st.untracked.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_stages_deleted_files_and_directories() {
+        let root = make_repo("deletions");
+        fs::create_dir_all(root.join("dir")).unwrap();
+        for f in ["a", "dir/b", "dir-keep"] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+
+        fs::remove_file(root.join("a")).unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        cmd_add_in_repo(&root, vec![root.join("a"), root.join("dir")]).unwrap();
+
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["dir-keep"]);
+        assert!(cmd_add_in_repo(&root, vec![root.join("never-existed")]).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The same repository reached by another spelling, as with Windows short
+    /// names (RUNNER~1) or a symlinked temp directory on macOS.
+    #[cfg(unix)]
+    #[test]
+    fn add_stages_deletion_through_an_aliased_path() {
+        let root = make_repo("alias");
+        fs::write(root.join("a"), b"x").unwrap();
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        fs::remove_file(root.join("a")).unwrap();
+
+        let alias = root.with_extension("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        cmd_add_in_repo(&root, vec![alias.join("a")]).unwrap();
+
+        assert!(load_index(&root).unwrap().entries.is_empty());
+        let _ = fs::remove_file(&alias);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn reset_and_restore_roundtrip() {
         let root = make_repo("reset-restore");
         commit_snapshot(&root, &[("a.txt", b"v1")], "initial");
@@ -1370,8 +1627,8 @@ mod tests {
     fn branch_and_checkout_switch_and_detach() {
         let root = make_repo("branch-checkout");
         let c1 = commit_snapshot(&root, &[("a.txt", b"first")], "c1");
-        cmd_branch_in_repo(&root, Some("feature".into())).unwrap();
-        assert!(cmd_branch_in_repo(&root, Some("../bad".into())).is_err());
+        cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
+        assert!(cmd_branch_in_repo(&root, Some("../bad".into()), false).is_err());
 
         let c2 = commit_snapshot(&root, &[("a.txt", b"second"), ("b.txt", b"only-main")], "c2");
 

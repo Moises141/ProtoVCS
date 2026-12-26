@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ pub fn read_verified_tree(root: &Path, hash: &str) -> Result<Tree> {
     let bytes = read_object_bytes(root, &hash)?;
     let tree: Tree = serde_json::from_slice(&bytes)
         .with_context(|| format!("Corrupt tree object: {}", hash))?;
-    let actual = tree.hash();
+    let actual = tree.hash()?;
     if actual != hash {
         bail!(
             "Corrupt tree object {}: expected hash {}, got {}",
@@ -115,7 +115,7 @@ pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
     let bytes = read_object_bytes(root, &hash)?;
     let commit: Commit = serde_json::from_slice(&bytes)
         .with_context(|| format!("Corrupt commit object: {}", hash))?;
-    let actual = commit.hash();
+    let actual = commit.hash()?;
     if actual != hash {
         bail!(
             "Corrupt commit object {}: expected hash {}, got {}",
@@ -146,7 +146,7 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
 
     let obj_dir = path
         .parent()
-        .expect("object path always has a parent directory");
+        .ok_or_else(|| anyhow::anyhow!("object path has no parent directory"))?;
     fs::create_dir_all(obj_dir)?;
 
     let bytes = serde_json::to_vec(value)?;
@@ -192,39 +192,85 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Index {
     pub entries: HashMap<String, String>,
+    /// Paths with the executable bit. Left out of the JSON when empty, so
+    /// files written by earlier versions read back unchanged.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub executable: BTreeSet<String>,
+}
+
+/// Git's rule: a file is executable if its owner can execute it.
+/// Always false on platforms without Unix permissions.
+pub fn is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Add or remove the executable bits. Does nothing on non-Unix platforms.
+pub fn set_executable(path: &Path, executable: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        let mode = perms.mode();
+        perms.set_mode(if executable {
+            mode | 0o100 | ((mode & 0o444) >> 2)
+        } else {
+            mode & !0o111
+        });
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+    Ok(())
 }
 
 /// A tree object records a snapshot of the index (path → blob hash).
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Tree {
     pub entries: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub executable: BTreeSet<String>,
 }
 
 impl Tree {
     /// Build a Tree from the current index.
     pub fn from_index(index: Index) -> Self {
+        let mut executable = index.executable;
+        executable.retain(|p| index.entries.contains_key(p));
         Tree {
             entries: index.entries,
+            executable,
         }
     }
 
-    /// Returns true when the tree contains no entries.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Compute the deterministic SHA-256 hash of this tree's canonical JSON.
-    pub fn hash(&self) -> String {
+    pub fn hash(&self) -> Result<String> {
         // Sort keys so the hash is deterministic regardless of insertion order.
         let mut sorted: Vec<(&String, &String)> = self.entries.iter().collect();
         sorted.sort_by_key(|(k, _)| *k);
-        let canonical = serde_json::to_string(&sorted).expect("tree serialization failed");
-        hex::encode(Sha256::digest(canonical.as_bytes()))
+        // Trees without executables hash exactly as they did before modes existed.
+        let canonical = if self.executable.is_empty() {
+            serde_json::to_string(&sorted)
+        } else {
+            serde_json::to_string(&(&sorted, &self.executable))
+        }
+            .map_err(|e| anyhow::anyhow!("tree serialization failed: {}", e))?;
+        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
     }
 
     /// Persist the tree as a loose object under `.protovcs/objects/<hash[..2]>/<hash[2..]>`.
     pub fn store(&self, root: &Path) -> Result<String> {
-        let hash = self.hash();
+        let hash = self.hash()?;
         write_object(root, &hash, self)?;
         Ok(hash)
     }
@@ -258,7 +304,7 @@ struct CommitSigningBody<'a> {
 
 impl Commit {
     /// Bytes signed by the author. The stored object hash also covers `signature`.
-    pub fn signing_bytes(&self) -> Vec<u8> {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let body = CommitSigningBody {
             tree: &self.tree,
             parents: &self.parents,
@@ -267,12 +313,10 @@ impl Commit {
             message: &self.message,
         };
         let mut bytes = b"PROTOVCS:COMMIT:v1|".to_vec();
-        bytes.extend_from_slice(
-            serde_json::to_string(&body)
-                .expect("commit signing serialization failed")
-                .as_bytes(),
-        );
-        bytes
+        let serialized = serde_json::to_string(&body)
+            .map_err(|e| anyhow::anyhow!("commit signing serialization failed: {}", e))?;
+        bytes.extend_from_slice(serialized.as_bytes());
+        Ok(bytes)
     }
 
     /// Create a commit authored and signed by `signing_key`.
@@ -295,7 +339,8 @@ impl Commit {
             message,
             signature: String::new(),
         };
-        commit.signature = hex::encode(signing_key.sign(&commit.signing_bytes()).to_bytes());
+        let signing = commit.signing_bytes()?;
+        commit.signature = hex::encode(signing_key.sign(&signing).to_bytes());
         Ok(commit)
     }
 
@@ -316,8 +361,9 @@ impl Commit {
             .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
         let signature = Signature::from_bytes(&sig_array);
 
+        let signing = self.signing_bytes()?;
         verifying_key
-            .verify(&self.signing_bytes(), &signature)
+            .verify(&signing, &signature)
             .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
         let _ = normalize_hash(&self.tree)?;
         for parent in &self.parents {
@@ -327,15 +373,16 @@ impl Commit {
     }
 
     /// Compute the deterministic SHA-256 hash of this commit's canonical JSON.
-    pub fn hash(&self) -> String {
-        let canonical = serde_json::to_string(self).expect("commit serialization failed");
-        hex::encode(Sha256::digest(canonical.as_bytes()))
+    pub fn hash(&self) -> Result<String> {
+        let canonical = serde_json::to_string(self)
+            .map_err(|e| anyhow::anyhow!("commit serialization failed: {}", e))?;
+        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
     }
 
     /// Persist the commit as a loose object and return its hash.
     pub fn store(&self, root: &Path) -> Result<String> {
         self.verify_signature()?;
-        let hash = self.hash();
+        let hash = self.hash()?;
         write_object(root, &hash, self)?;
         Ok(hash)
     }
@@ -343,6 +390,17 @@ impl Commit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_hash_is_unchanged_without_executables() {
+        let mut tree = super::Tree::default();
+        tree.entries.insert("a".into(), "0".repeat(64));
+        let legacy = format!("[[\"a\",\"{}\"]]", "0".repeat(64));
+        let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(legacy.as_bytes()));
+        assert_eq!(tree.hash().unwrap(), expected);
+        tree.executable.insert("a".into());
+        assert_ne!(tree.hash().unwrap(), expected);
+    }
+
     use super::*;
     use std::sync::Arc;
     use std::thread;
@@ -411,8 +469,8 @@ mod tests {
         let dir = Arc::new(make_temp_dir("concurrent"));
         let mut entries = HashMap::new();
         entries.insert("file.txt".to_string(), "a".repeat(64));
-        let tree = Arc::new(Tree { entries });
-        let expected_hash = tree.hash();
+        let tree = Arc::new(Tree { entries, ..Default::default() });
+        let expected_hash = tree.hash().unwrap();
 
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -428,7 +486,7 @@ mod tests {
 
         let obj_path = object_path(&dir, &expected_hash).unwrap();
         let parsed: Tree = serde_json::from_slice(&fs::read(obj_path).unwrap()).unwrap();
-        assert_eq!(parsed.hash(), expected_hash);
+        assert_eq!(parsed.hash().unwrap(), expected_hash);
         let _ = fs::remove_dir_all(&*dir);
     }
 
@@ -437,7 +495,7 @@ mod tests {
         let dir = make_temp_dir("overwrite");
         let mut entries = HashMap::new();
         entries.insert("a.txt".to_string(), "b".repeat(64));
-        let tree = Tree { entries };
+        let tree = Tree { entries, ..Default::default() };
         let hash = tree.store(&dir).unwrap();
         let obj_path = object_path(&dir, &hash).unwrap();
         let first_bytes = fs::read(&obj_path).unwrap();
@@ -466,7 +524,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let mut entries = HashMap::new();
         entries.insert("a.txt".to_string(), "b".repeat(64));
-        let tree = Tree { entries };
+        let tree = Tree { entries, ..Default::default() };
         let tree_hash = tree.store(&dir).unwrap();
         let commit = Commit::create_signed(tree_hash.clone(), vec![], &key, 1, "ok".into()).unwrap();
         let commit_hash = commit.store(&dir).unwrap();

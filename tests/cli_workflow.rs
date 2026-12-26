@@ -318,3 +318,64 @@ fn whoami_prints_deterministic_ed25519_pubkey() {
     assert!(key1.bytes().all(|b| b.is_ascii_hexdigit()));
     assert_eq!(key1, key2);
 }
+#[test]
+fn deleting_every_file_can_be_committed() {
+    let repo = TempRepo::new("delete-all");
+    repo.run_ok(&["init"]);
+    repo.run_err(&["commit", "-m", "empty"]);
+
+    repo.write("a.txt", b"1");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "one"]);
+    repo.run_ok(&["branch", "keep"]);
+
+    fs::remove_file(repo.path().join("a.txt")).expect("failed to delete");
+    repo.run_ok(&["add", "./a.txt"]);
+    repo.run_ok(&["commit", "-m", "delete all"]);
+    repo.run_err(&["commit", "-m", "nothing"]);
+
+    repo.run_ok(&["checkout", "keep"]);
+    assert_eq!(repo.read("a.txt"), b"1");
+    repo.run_ok(&["checkout", "main"]);
+    assert!(!repo.path().join("a.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_bit_is_committed_and_survives_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = TempRepo::new("exec-bit");
+    let script = repo.path().join("run.sh");
+    let mode = || fs::metadata(&script).expect("stat").permissions().mode() & 0o777;
+    let chmod = |m| fs::set_permissions(&script, fs::Permissions::from_mode(m)).expect("chmod");
+
+    repo.run_ok(&["init"]);
+    repo.write("run.sh", b"#!/bin/sh\n");
+    repo.write("private", b"p");
+    chmod(0o644);
+    repo.run_ok(&["add", "."]);
+    repo.run_ok(&["commit", "-m", "plain"]);
+    repo.run_ok(&["branch", "plain"]);
+    fs::set_permissions(repo.path().join("private"), fs::Permissions::from_mode(0o600))
+        .expect("chmod");
+
+    // A mode-only change is visible, blocks checkout and can be committed.
+    chmod(0o755);
+    assert!(repo.run_ok(&["status"]).contains("run.sh"));
+    repo.run_err(&["checkout", "plain"]);
+    repo.run_ok(&["add", "."]);
+    repo.run_ok(&["commit", "-m", "executable"]);
+
+    repo.run_ok(&["checkout", "plain"]);
+    assert_eq!(mode() & 0o111, 0);
+    repo.run_ok(&["checkout", "main"]);
+    assert_ne!(mode() & 0o100, 0);
+
+    fs::remove_file(&script).expect("delete");
+    repo.run_ok(&["restore", "run.sh"]);
+    assert_ne!(mode() & 0o100, 0);
+
+    // An unchanged file keeps its own permissions across checkouts.
+    let other = fs::metadata(repo.path().join("private")).expect("stat");
+    assert_eq!(other.permissions().mode() & 0o777, 0o600);
+}

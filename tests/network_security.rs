@@ -201,6 +201,76 @@ fn raw_http(
     Ok((status_code, resp_body.to_string()))
 }
 
+/// Sends a raw binary HTTP/1.1 request with custom headers.
+fn raw_http_binary(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        method,
+        path,
+        port,
+        body.len()
+    );
+    for (name, value) in headers {
+        req.push_str(&format!("{}: {}\r\n", name, value));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((resp.as_str(), ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status_code, resp_body.to_string()))
+}
+
+fn send_signed_binary_push(
+    port: u16,
+    key: &SigningKey,
+    filename: &str,
+    content: &[u8],
+) -> std::io::Result<(u16, String)> {
+    let nonce = fetch_challenge(port);
+    let pub_key = hex::encode(key.verifying_key().to_bytes());
+    let content_hash = hex::encode(Sha256::digest(content));
+    let sig_hex = hex::encode(
+        key.sign(&push_signing_bytes(&nonce, filename, &content_hash))
+            .to_bytes(),
+    );
+
+    let headers = [
+        ("x-protovcs-pubkey", pub_key.as_str()),
+        ("x-protovcs-content-hash", content_hash.as_str()),
+        ("x-protovcs-nonce", nonce.as_str()),
+        ("x-protovcs-signature", sig_hex.as_str()),
+    ];
+    raw_http_binary(port, "POST", "/push", &headers, &push_body(filename, content))
+}
+
+fn push_body(filename: &str, content: &[u8]) -> Vec<u8> {
+    let mut body = (filename.len() as u16).to_be_bytes().to_vec();
+    body.extend_from_slice(filename.as_bytes());
+    body.extend_from_slice(content);
+    body
+}
+
 fn fetch_challenge(port: u16) -> String {
     let (code, body) = raw_http(port, "GET", "/handshake", None).expect("handshake request failed");
     assert_eq!(code, 200, "unexpected handshake status {}: {}", code, body);
@@ -216,26 +286,6 @@ fn push_signing_bytes(nonce_hex: &str, filename: &str, content_hash: &str) -> Ve
 
 fn join_signing_bytes(nonce_hex: &str, pub_key: &str) -> Vec<u8> {
     format!("PROTOVCS:JOIN:v1|{nonce_hex}|{pub_key}").into_bytes()
-}
-
-fn build_signed_push_json(port: u16, key: &SigningKey, filename: &str, content: &[u8]) -> String {
-    let nonce = fetch_challenge(port);
-    let pub_key = hex::encode(key.verifying_key().to_bytes());
-    let content_hash = hex::encode(Sha256::digest(content));
-    let sig_hex = hex::encode(
-        key.sign(&push_signing_bytes(&nonce, filename, &content_hash))
-            .to_bytes(),
-    );
-
-    serde_json::json!({
-        "pub_key": pub_key,
-        "filename": filename,
-        "content_hex": hex::encode(content),
-        "sig_hex": sig_hex,
-        "content_hash": content_hash,
-        "nonce_hex": nonce,
-    })
-    .to_string()
 }
 
 #[test]
@@ -322,6 +372,26 @@ fn push_tamper_rejected_and_not_written() {
 }
 
 #[test]
+fn push_keeps_non_ascii_and_spaced_names() {
+    let host = TempNode::new("push-names-host");
+    let peer = TempNode::new("push-names-peer");
+    let server = host.start_server();
+    let addr = server.addr();
+
+    host.run_ok(&["permissions", "--allow-push", "true", "--address", &addr]);
+    peer.run_ok(&["join", &addr]);
+    let peer_pub = hex::encode(peer.load_signing_key().verifying_key().to_bytes());
+    let dir = host.path().join("received").join(peer_pub);
+
+    let long = "n".repeat(250);
+    for name in ["résumé.txt", "日本語.md", "100%.txt", "a b.txt", "a_b.txt", &long] {
+        let file = peer.write(name, name.as_bytes());
+        peer.run_ok(&["push", file.to_str().unwrap(), &addr]);
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), name.as_bytes());
+    }
+}
+
+#[test]
 fn push_forged_signature_rejected() {
     let host = TempNode::new("push-forged-host");
     let peer = TempNode::new("push-forged-peer");
@@ -333,6 +403,7 @@ fn push_forged_signature_rejected() {
 
     // Claim peer's registered pubkey, but sign with an attacker key.
     let peer_key = peer.load_signing_key();
+    let peer_pub = hex::encode(peer_key.verifying_key().to_bytes());
     let attacker_key = SigningKey::from_bytes(&[99u8; 32]);
     let content = b"forged message";
     let content_hash = hex::encode(Sha256::digest(content));
@@ -343,19 +414,30 @@ fn push_forged_signature_rejected() {
             .to_bytes(),
     );
 
-    let payload = serde_json::json!({
-        "pub_key": hex::encode(peer_key.verifying_key().to_bytes()),
-        "filename": "forged.txt",
-        "content_hex": hex::encode(content),
-        "sig_hex": forged_sig,
-        "content_hash": content_hash,
-        "nonce_hex": nonce,
-    })
-    .to_string();
+    let headers = [
+        ("x-protovcs-pubkey", peer_pub.as_str()),
+        ("x-protovcs-content-hash", content_hash.as_str()),
+        ("x-protovcs-nonce", nonce.as_str()),
+        ("x-protovcs-signature", forged_sig.as_str()),
+    ];
 
-    let (code, body) = raw_http(server.port, "POST", "/push", Some(&payload)).unwrap();
+    let (code, body) =
+        raw_http_binary(
+            server.port,
+            "POST",
+            "/push",
+            &headers,
+            &push_body("forged.txt", content),
+        )
+        .unwrap();
     assert_eq!(code, 401, "expected 401 Unauthorized, got {}: {}", code, body);
     assert!(!host.path().join("received/forged.txt").exists());
+    assert!(!host
+        .path()
+        .join("received")
+        .join(&peer_pub)
+        .join("forged.txt")
+        .exists());
 }
 
 #[test]
@@ -369,10 +451,15 @@ fn push_path_traversal_does_not_escape_received_dir() {
     peer.run_ok(&["join", &addr]);
 
     let peer_key = peer.load_signing_key();
-    let payload = build_signed_push_json(server.port, &peer_key, "../../escaped.txt", b"escape attempt");
-    let (_code, _body) = raw_http(server.port, "POST", "/push", Some(&payload)).unwrap();
+    let (code, body) = send_signed_binary_push(
+        server.port,
+        &peer_key,
+        "../../escaped.txt",
+        b"escape attempt",
+    )
+    .unwrap();
 
-    // Regardless of whether the server rejects or sanitizes, nothing may escape `received/`.
+    assert_eq!(code, 400, "expected rejection, got {}: {}", code, body);
     assert!(!host.path().join("escaped.txt").exists());
     if let Some(parent) = host.path().parent() {
         assert!(!parent.join("escaped.txt").exists());
@@ -440,8 +527,7 @@ fn concurrent_authorized_pushes_succeed_without_corruption() {
                 let key = SigningKey::from_bytes(&key_bytes);
                 let name = format!("file_{}.txt", i);
                 let content = format!("concurrent-payload-{}", i).into_bytes();
-                let payload = build_signed_push_json(port, &key, &name, &content);
-                let (code, body) = raw_http(port, "POST", "/push", Some(&payload)).unwrap();
+                let (code, body) = send_signed_binary_push(port, &key, &name, &content).unwrap();
                 assert_eq!(code, 200, "push {} failed: {}", i, body);
                 (name, content)
             })
@@ -451,13 +537,7 @@ fn concurrent_authorized_pushes_succeed_without_corruption() {
     let peer_pub = hex::encode(peer_key.verifying_key().to_bytes());
     for h in handles {
         let (name, expected) = h.join().unwrap();
-        let actual = fs::read(
-            host.path()
-                .join("received")
-                .join(&peer_pub)
-                .join(&name),
-        )
-        .unwrap();
+        let actual = fs::read(host.path().join("received").join(&peer_pub).join(&name)).unwrap();
         assert_eq!(actual, expected, "corrupted file {}", name);
     }
 }

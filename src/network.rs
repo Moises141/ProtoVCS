@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Json, Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -52,16 +53,6 @@ pub struct NodeInfo {
 pub struct JoinPayload {
     pub info: NodeInfo,
     pub sig_hex: String,
-    pub nonce_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct PushPayload {
-    pub pub_key: String,
-    pub filename: String,
-    pub content_hex: String,
-    pub sig_hex: String,
-    pub content_hash: String,
     pub nonce_hex: String,
 }
 
@@ -152,7 +143,11 @@ pub fn shutdown_signing_bytes(nonce_hex: &str, requester: &str) -> Vec<u8> {
     format!("PROTOVCS:SHUTDOWN:v1|{nonce_hex}|{requester}").into_bytes()
 }
 
-pub fn permissions_signing_bytes(nonce_hex: &str, requester: &str, perms: &Permissions) -> Vec<u8> {
+pub fn permissions_signing_bytes(
+    nonce_hex: &str,
+    requester: &str,
+    perms: &Permissions,
+) -> Vec<u8> {
     format!(
         "PROTOVCS:PERMISSIONS:v1|{nonce_hex}|{requester}|{}|{}|{}",
         perms.allow_read, perms.allow_write, perms.allow_remote_push
@@ -180,15 +175,32 @@ impl NetworkRegistry {
         }
         let file = fs::File::open(&path)
             .with_context(|| format!("Failed to open registry at {:?}", path))?;
-        serde_json::from_reader(file)
-            .with_context(|| format!("Corrupt registry JSON at {:?}", path))
+        let mut registry: Self = serde_json::from_reader(file)
+            .with_context(|| format!("Corrupt registry JSON at {:?}", path))?;
+        registry.drop_non_canonical_keys();
+        Ok(registry)
+    }
+
+    /// Remove alias identities and undo promotions that depended on their votes.
+    fn drop_non_canonical_keys(&mut self) {
+        self.nodes.retain(|key, _| is_canonical_pubkey(key));
+        self.votes.retain(|key, _| is_canonical_pubkey(key));
+        for voters in self.votes.values_mut() {
+            voters.retain(|key| is_canonical_pubkey(key));
+        }
+        for (key, node) in &mut self.nodes {
+            let count = self.votes.get(key).map_or(0, HashSet::len);
+            if node.role == NodeRole::Gate && count < 2 {
+                node.role = NodeRole::Member;
+            }
+        }
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
         let path = root.join(".protovcs/registry.json");
         let dir = path
             .parent()
-            .expect("registry path always has a parent directory");
+            .ok_or_else(|| anyhow::anyhow!("registry path has no parent directory"))?;
         fs::create_dir_all(dir)?;
 
         let bytes = serde_json::to_vec_pretty(self)?;
@@ -205,7 +217,7 @@ impl NetworkRegistry {
                 .create_new(true)
                 .open(&tmp_path)?;
             file.write_all(&bytes)?;
-            file.flush()?;
+            file.sync_all()?;
             Ok(())
         })();
 
@@ -607,125 +619,96 @@ async fn permissions_handler(
 
 // --- Push ---
 
-async fn push_handler(
+async fn push_binary_handler(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<PushPayload>,
-) -> impl IntoResponse {
-    // 1. Check permissions (read lock)
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<String, HandlerError> {
+    let (filename, content) = decode_push_body(&body).map_err(HandlerError::bad_request)?;
+    if content.len() > MAX_BODY_BYTES {
+        return Err(HandlerError::bad_request("payload too large"));
+    }
+
+    let pub_key = required_header(&headers, "x-protovcs-pubkey")?;
+    let content_hash = required_header(&headers, "x-protovcs-content-hash")?;
+    let nonce_hex = required_header(&headers, "x-protovcs-nonce")?;
+    let sig_hex = required_header(&headers, "x-protovcs-signature")?;
+
+    if pub_key.len() != 64 || !pub_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HandlerError::bad_request("Invalid sender public key"));
+    }
+    let pub_key_lower = pub_key.to_ascii_lowercase();
+
+    // 1. Check receiver permission and sender registration (read lock)
     {
         let registry = read_registry(&state);
         let my_pub_key = hex::encode(state.identity.verifying_key().to_bytes());
-
-        let my_node = match registry.nodes.get(&my_pub_key) {
-            Some(n) => n,
-            None => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Receiver not in registry",
-                )
-            }
-        };
+        let my_node = registry
+            .nodes
+            .get(&my_pub_key)
+            .ok_or_else(|| HandlerError::internal("Receiver not in registry"))?;
 
         if !my_node.permissions.allow_remote_push {
-            return error_response(StatusCode::FORBIDDEN, "Remote push not allowed");
+            return Err(HandlerError::forbidden("Remote push not allowed"));
         }
 
-        if !registry.nodes.contains_key(&payload.pub_key) {
-            return error_response(StatusCode::FORBIDDEN, "Sender not registered");
+        if !registry.nodes.contains_key(&pub_key_lower) {
+            return Err(HandlerError::forbidden("Sender not registered"));
         }
     }
 
-    if let Err(err) = peek_challenge(&state, &payload.nonce_hex) {
-        return err.into_response();
+    // 2. Verify hash against the file bytes first
+    let actual = hex::encode(Sha256::digest(content));
+    if actual != content_hash.to_ascii_lowercase() {
+        return Err(HandlerError::bad_request("content-hash mismatch"));
     }
 
-    // 2. Verify signature (no lock)
-    let verifying_key = match decode_pubkey(&payload.pub_key) {
-        Ok(vk) => vk,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-    };
+    // 3. Verify the signature over the exact name and hash the client signed
+    verify_signed_nonce(
+        &state,
+        nonce_hex,
+        pub_key,
+        sig_hex,
+        &push_signing_bytes(nonce_hex, filename, content_hash),
+    )?;
 
-    let signature = match decode_signature(&payload.sig_hex) {
-        Ok(sig) => sig,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
-    };
+    // 4. Validate the filename after signature verification
+    validate_filename(filename)
+        .map_err(|e| HandlerError::bad_request(format!("Invalid filename: {}", e)))?;
 
-    if verifying_key
-        .verify(
-            &push_signing_bytes(&payload.nonce_hex, &payload.filename, &payload.content_hash),
-            &signature,
-        )
-        .is_err()
-    {
-        return error_response(StatusCode::UNAUTHORIZED, "Invalid signature");
-    }
+    // 5. Isolate each sender under received/<lowercase-pubkey>/ and write atomically
+    let dest_dir = state.root.join("received").join(&pub_key_lower);
+    fs::create_dir_all(&dest_dir).map_err(|e| HandlerError::internal(e.to_string()))?;
+    let dest = dest_dir.join(filename);
+    write_file_atomic(&dest, content).map_err(|e| HandlerError::internal(e.to_string()))?;
 
-    if let Err(err) = consume_challenge(&state, &payload.nonce_hex) {
-        return err.into_response();
-    }
+    Ok(format!("Received {}", filename))
+}
 
-    // 3. Verify content and save (no lock)
-    let content = match hex::decode(&payload.content_hex) {
-        Ok(c) => c,
-        Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                &format!("Invalid content hex: {}", e),
-            )
-        }
-    };
-
-    let actual_hash = hex::encode(Sha256::digest(&content));
-    if actual_hash != payload.content_hash {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "Content hash mismatch - possible tampering",
-        );
-    }
-
-    if payload.pub_key.len() != 64 || !payload.pub_key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return error_response(StatusCode::BAD_REQUEST, "Invalid sender public key");
-    }
-
-    let safe_name = sanitize_filename(&payload.filename);
-    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
-        return error_response(StatusCode::BAD_REQUEST, "Invalid filename");
-    }
-
-    // Isolate each sender so sanitized names cannot overwrite another peer's files.
-    let recv_dir = state
-        .root
-        .join("received")
-        .join(payload.pub_key.to_ascii_lowercase());
-    if let Err(e) = fs::create_dir_all(&recv_dir) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Failed to create dir: {}", e),
-        );
-    }
-
-    let target = recv_dir.join(&safe_name);
-
-    if let Err(e) = write_file_atomic(&target, &content) {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Failed to write file: {}", e),
-        );
-    }
-
-    let short_key = &payload.pub_key[..16.min(payload.pub_key.len())];
-    let msg = format!("File received: {} (from {})", payload.filename, short_key);
-
-    (StatusCode::OK, msg).into_response()
+fn required_header<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+) -> Result<&'a str, HandlerError> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| HandlerError::bad_request(format!("missing or invalid header: {}", name)))
 }
 
 // --- Helper functions ---
 
-fn error_response(status: StatusCode, msg: &str) -> axum::response::Response {
-    (status, msg.to_string()).into_response()
+/// One key must have exactly one spelling, or it can register as several nodes.
+fn is_canonical_pubkey(pub_key: &str) -> bool {
+    pub_key.len() == 64
+        && pub_key
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn decode_pubkey(pub_key: &str) -> Result<VerifyingKey, String> {
+    if !is_canonical_pubkey(pub_key) {
+        return Err("Pubkey must be 64 lowercase hex characters".to_string());
+    }
     let bytes = hex::decode(pub_key).map_err(|_| "Invalid pubkey hex".to_string())?;
     let array: [u8; 32] = bytes
         .try_into()
@@ -744,13 +727,12 @@ fn decode_signature(sig_hex: &str) -> Result<Signature, String> {
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
-        .expect("target path always has a parent directory");
+        .ok_or_else(|| anyhow::anyhow!("target path has no parent directory"))?;
     fs::create_dir_all(dir)?;
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        ".tmp-{}-{}",
         std::process::id(),
         seq
     );
@@ -762,7 +744,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .open(&tmp_path)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        file.sync_all()?;
         Ok(())
     })();
 
@@ -778,36 +760,53 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_filename(filename: &str) -> String {
-    let cleaned: String = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| {
-            s.chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| "unnamed_file".to_string());
+const MAX_NAME_BYTES: usize = 255;
 
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let is_reserved = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-    );
-
-    if is_reserved {
-        format!("_{}", cleaned)
-    } else {
-        cleaned
+/// Accept a name exactly as sent, or reject it. Names are never rewritten, so
+/// two different files cannot silently end up as one.
+pub fn validate_filename(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("name is empty, '.' or '..'");
     }
+    if name.len() > MAX_NAME_BYTES {
+        return Err("name is longer than 255 bytes");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || "/\\<>:\"|?*".contains(c))
+    {
+        return Err("name contains a path separator or a reserved character");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("name ends with a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = stem.trim_end().to_ascii_uppercase();
+    let numbered_device = stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9');
+    if numbered_device || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return Err("name is reserved on Windows");
+    }
+    Ok(())
+}
+
+/// Push body layout: [name length: u16 big-endian][UTF-8 name][file bytes]
+pub fn encode_push_body(name: &str, content: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let len = u16::try_from(name.len()).map_err(|_| "name is too long")?;
+    let mut body = Vec::with_capacity(2 + name.len() + content.len());
+    body.extend_from_slice(&len.to_be_bytes());
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(content);
+    Ok(body)
+}
+
+fn decode_push_body(body: &[u8]) -> Result<(&str, &[u8]), &'static str> {
+    let (len, rest) = body.split_first_chunk::<2>().ok_or("truncated push body")?;
+    let len = usize::from(u16::from_be_bytes(*len));
+    let (name, content) = rest.split_at_checked(len).ok_or("truncated push body")?;
+    let name = std::str::from_utf8(name).map_err(|_| "filename is not valid UTF-8")?;
+    Ok((name, content))
 }
 
 // --- Server startup ---
@@ -857,8 +856,8 @@ pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
             "/permissions",
             get(get_permissions_handler).post(permissions_handler),
         )
-        .route("/push", post(push_handler))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route("/push", post(push_binary_handler))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 2 + MAX_NAME_BYTES))
         .with_state(shared_state);
 
     let addr = format!("{}:{}", bind, port);
@@ -878,6 +877,7 @@ pub async fn run_server(root: PathBuf, bind: &str, port: u16) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use ed25519_dalek::Signer;
@@ -893,7 +893,11 @@ mod tests {
         dir
     }
 
-    fn make_test_state(root: PathBuf, local_key: SigningKey, registry: NetworkRegistry) -> Arc<AppState> {
+    fn make_test_state(
+        root: PathBuf,
+        local_key: SigningKey,
+        registry: NetworkRegistry,
+    ) -> Arc<AppState> {
         let (tx, _) = tokio::sync::broadcast::channel(1);
         Arc::new(AppState {
             root,
@@ -909,6 +913,33 @@ mod tests {
         fs::write(dir.join(".protovcs/registry.json"), "{not valid json").unwrap();
         assert!(NetworkRegistry::load(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_key_alias_is_rejected_and_cleaned_up() {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let lower = hex::encode(key.verifying_key().to_bytes());
+        let upper = lower.to_ascii_uppercase();
+        assert!(decode_pubkey(&lower).is_ok());
+        assert!(decode_pubkey(&upper).is_err());
+
+        let mut registry = NetworkRegistry::default();
+        for k in [&lower, &upper] {
+            let info = NodeInfo {
+                pub_key: k.clone(),
+                role: NodeRole::Gate,
+                address: "x".into(),
+                permissions: Permissions::default(),
+            };
+            registry.nodes.insert(k.clone(), info);
+        }
+        registry
+            .votes
+            .insert(lower.clone(), HashSet::from([upper.clone()]));
+        registry.drop_non_canonical_keys();
+
+        assert_eq!(registry.nodes.len(), 1);
+        assert_eq!(registry.nodes[&lower].role, NodeRole::Member);
     }
 
     #[test]
@@ -1029,11 +1060,21 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_filename_handles_windows_reserved_names() {
-        assert_eq!(sanitize_filename("CON"), "_CON");
-        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
-        assert_eq!(sanitize_filename("../COM1.log"), "_COM1.log");
-        assert_eq!(sanitize_filename("normal_file.rs"), "normal_file.rs");
+    fn filenames_are_kept_or_rejected() {
+        for ok in ["résumé.txt", "日本語.md", "a b (1).txt", "100%.txt", ".env"] {
+            assert!(validate_filename(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "..", "../x", "a\\b", "a:b", "CON", "nul.txt", "com1.log", "x.", "a\nb"] {
+            assert!(validate_filename(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn push_body_roundtrips_and_rejects_truncation() {
+        let body = encode_push_body("é.txt", b"data").unwrap();
+        assert_eq!(decode_push_body(&body), Ok(("é.txt", &b"data"[..])));
+        assert!(decode_push_body(&body[..4]).is_err());
+        assert!(decode_push_body(&[0]).is_err());
     }
 
     #[tokio::test]
