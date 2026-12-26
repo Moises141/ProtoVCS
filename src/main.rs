@@ -20,7 +20,7 @@ use objects::{
     object_path, read_verified_commit, read_verified_tree, resolve_head, validate_branch_name,
     Commit, Index, Tree,
 };
-use status::{get_status, is_protected_path};
+use status::{get_status, is_excluded_path};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -497,8 +497,8 @@ fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &mut Index) 
         .to_string_lossy()
         .replace('\\', "/");
     validate_rel_path(&rel_path)?;
-    if is_protected_path(&rel_path) {
-        anyhow::bail!("Refusing to stage repository metadata: {:?}", rel_path);
+    if is_excluded_path(&rel_path) {
+        anyhow::bail!("Refusing to stage excluded path: {:?}", rel_path);
     }
     let hash = store_blob(root, file)?;
     index.entries.insert(rel_path.clone(), hash);
@@ -528,10 +528,10 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
                 .with_context(|| format!("Could not find path: {:?}", abs_path))?,
         );
 
-        let inside_metadata = canonical
+        let excluded = canonical
             .strip_prefix(&canonical_root)
-            .is_ok_and(|rel| is_protected_path(&rel.to_string_lossy()));
-        if inside_metadata {
+            .is_ok_and(|rel| is_excluded_path(&rel.to_string_lossy()));
+        if excluded {
             continue;
         }
         if !canonical.starts_with(&canonical_root) {
@@ -552,7 +552,9 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             for entry_res in WalkDir::new(&canonical)
                 .into_iter()
                 .filter_entry(|e| {
-                    e.depth() == 0 || !is_protected_path(&e.file_name().to_string_lossy())
+                    e.path()
+                        .strip_prefix(&canonical_root)
+                        .map_or(true, |rel| !is_excluded_path(&rel.to_string_lossy()))
                 })
             {
                 let entry = entry_res.with_context(|| {
@@ -585,8 +587,8 @@ fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
         }
     }
 
-    // Untrack metadata staged by earlier versions. The files stay on disk.
-    index.entries.retain(|k, _| !is_protected_path(k));
+    // Untrack excluded paths staged by earlier versions. The files stay on disk.
+    index.entries.retain(|k, _| !is_excluded_path(k));
 
     save_index(&canonical_root, &index)?;
     Ok(())
@@ -660,8 +662,8 @@ fn cmd_restore_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
     for path in paths {
         let rel = normalize_rel_path(root, &path)?;
-        if is_protected_path(&rel) {
-            anyhow::bail!("Refusing to overwrite repository metadata: {}", rel);
+        if is_excluded_path(&rel) {
+            anyhow::bail!("Refusing to overwrite excluded path: {}", rel);
         }
         let target_path = safe_repo_path(root, &rel)?;
         let hash = index
@@ -799,7 +801,7 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
     // 4. Validate every filesystem path (no traversal, no symlinks) and pre-read + verify all target blobs.
     let mut old_paths = Vec::new();
     for old_rel in old_tree.keys() {
-        if !target_tree.contains_key(old_rel) && !is_protected_path(old_rel) {
+        if !target_tree.contains_key(old_rel) && !is_excluded_path(old_rel) {
             let full = safe_repo_path(&canonical_root, old_rel)?;
             old_paths.push(full);
         }
@@ -807,9 +809,9 @@ fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
 
     let mut prepared_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(target_tree.len());
     for (rel_path, hash) in &target_tree {
-        if is_protected_path(rel_path) {
+        if is_excluded_path(rel_path) {
             anyhow::bail!(
-                "Checkout aborted: target commit contains repository metadata '{}'",
+                "Checkout aborted: target commit contains excluded path '{}'",
                 rel_path
             );
         }
@@ -1466,6 +1468,24 @@ mod tests {
         assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["sub/ok.txt"]);
         assert!(root.join("sub/.protovcs/identity.key").exists());
         assert!(get_status(&root).unwrap().untracked.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_and_status_both_ignore_received() {
+        let root = make_repo("received");
+        fs::create_dir_all(root.join("received/peer")).unwrap();
+        fs::create_dir_all(root.join("src/received")).unwrap();
+        fs::write(root.join("received/peer/f"), b"pushed").unwrap();
+        fs::write(root.join("src/received/mine"), b"mine").unwrap();
+
+        cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
+        cmd_add_in_repo(&root, vec![root.join("received")]).unwrap();
+
+        let entries = load_index(&root).unwrap().entries;
+        assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["src/received/mine"]);
+        let st = get_status(&root).unwrap();
+        assert!(st.unstaged.is_empty() && st.untracked.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

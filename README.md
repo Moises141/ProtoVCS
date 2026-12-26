@@ -69,6 +69,15 @@ The compiled binary will be available at `target/release/ProtoVCS` (or `target\r
 ./target/release/ProtoVCS checkout feature
 ```
 
+## Excluded Paths
+
+ProtoVCS never stages these:
+
+- `.protovcs/` and `.git/`, at any depth
+- `received/` in the repository root, where files pushed by peers are stored
+
+`restore` and `checkout` refuse to write them. If an earlier version staged any of these, run `add .` and then `commit` to untrack them. The files stay on disk. Commits that already contain them cannot be checked out.
+
 ## Networking Usage
 
 ```bash
