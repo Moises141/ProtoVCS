@@ -1,6 +1,6 @@
 // src/log.rs
 use anyhow::{bail, Result};
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{FixedOffset, TimeZone};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -102,8 +102,11 @@ fn print_entry(entry: &LogEntry) {
     };
 
     println!("\x1b[33mcommit {}{}\x1b[0m", entry.hash, decoration);
-    println!("Author: {}", entry.commit.author);
-    let formatted = format_timestamp(entry.commit.timestamp);
+    let author = &entry.commit.author;
+    println!("Author: {} <{}>", author.name, author.email);
+    let key = entry.commit.committer.key.as_deref().unwrap_or_default();
+    println!("Signed: {}", key);
+    let formatted = format_timestamp(author.time, author.offset);
     println!("Date:   {}", formatted);
     println!();
     for line in entry.commit.message.lines() {
@@ -112,16 +115,11 @@ fn print_entry(entry: &LogEntry) {
     println!();
 }
 
-fn format_timestamp(unix_secs: u64) -> String {
-    let Ok(secs) = i64::try_from(unix_secs) else {
-        return format!("<invalid timestamp: {}>", unix_secs);
-    };
-    match Local.timestamp_opt(secs, 0) {
-        chrono::LocalResult::Single(dt) => {
-            let dt: DateTime<Local> = dt;
-            dt.format("%Y-%m-%d %H:%M:%S %z").to_string()
-        }
-        _ => format!("<invalid timestamp: {}>", unix_secs),
+fn format_timestamp(unix_secs: i64, offset_minutes: i32) -> String {
+    let zone = FixedOffset::east_opt(offset_minutes.saturating_mul(60));
+    match zone.and_then(|z| z.timestamp_opt(unix_secs, 0).single()) {
+        Some(date) => date.format("%Y-%m-%d %H:%M:%S %z").to_string(),
+        None => format!("<invalid timestamp: {}>", unix_secs),
     }
 }
 
@@ -164,19 +162,18 @@ mod tests {
     fn tampered_commit_history_returns_corruption_error() {
         let root = make_repo("tamper");
         let key = test_key();
-        let commit = Commit::create_signed("0".repeat(64), vec![], &key, 1, "A".into()).unwrap();
+        let commit = Commit::for_test("0".repeat(64), vec![], &key, 1, "A".into()).unwrap();
         let hash = commit.store(&root).unwrap();
         let path = object_path(&root, &hash).unwrap();
         let mut tampered = commit;
         tampered.message = "TAMPERED".into();
-        fs::write(path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        fs::write(path, tampered.message.as_bytes()).unwrap();
         fs::write(root.join(".protovcs/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(root.join(".protovcs/refs/heads/main"), &hash).unwrap();
 
         let err = get_log(&root).unwrap_err();
         assert!(
-            err.to_string().contains("Corrupt commit object")
-                || err.to_string().contains("signature"),
+            err.to_string().contains("Corrupt object"),
             "unexpected error: {err}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -186,9 +183,9 @@ mod tests {
     fn detached_head_returns_correct_history() {
         let root = make_repo("detached");
         let key = test_key();
-        let c1 = Commit::create_signed("0".repeat(64), vec![], &key, 1, "first".into()).unwrap();
+        let c1 = Commit::for_test("0".repeat(64), vec![], &key, 1, "first".into()).unwrap();
         let h1 = c1.store(&root).unwrap();
-        let c2 = Commit::create_signed("0".repeat(64), vec![h1.clone()], &key, 2, "second".into())
+        let c2 = Commit::for_test("0".repeat(64), vec![h1.clone()], &key, 2, "second".into())
             .unwrap();
         let h2 = c2.store(&root).unwrap();
         fs::write(root.join(".protovcs/HEAD"), &h2).unwrap();

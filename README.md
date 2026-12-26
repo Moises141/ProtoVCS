@@ -84,6 +84,25 @@ On Linux and macOS, ProtoVCS records each file's executable bit. A `chmod` on it
 
 Commits made before this feature have no modes. After upgrading, scripts that are executable show as modified until you run `add .` and `commit`.
 
+## Object Format
+
+Each object is `<type> <length>\0<content>`, compressed with zlib. Its ID is the SHA-256 of the uncompressed bytes.
+
+- `blob`: the file bytes
+- `tree`: one per folder, with a mode, name and ID for each entry
+- `commit`: tree, parents, author, committer, signature and message
+
+The committer signs each commit. Names and emails are claims; the key is what can be verified. Print any object with `cat <id>`.
+
+Before your first commit:
+
+```bash
+ProtoVCS config user.name "Your Name"
+ProtoVCS config user.email you@example.com
+```
+
+Repositories from earlier versions are not supported. Move `.protovcs` aside, run `init` again, and copy `identity.key` back to keep your identity.
+
 ## Networking Usage
 
 ```bash

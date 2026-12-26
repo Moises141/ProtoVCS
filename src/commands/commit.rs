@@ -1,6 +1,8 @@
 use anyhow::Context;
 use anyhow::Result;
-use chrono::Utc;
+use chrono::Local;
+use crate::config;
+use crate::objects::Person;
 use crate::fsutil::write_file_atomic;
 use crate::network;
 use crate::objects::Commit;
@@ -25,6 +27,13 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
 
     let index: Index = serde_json::from_reader(fs::File::open(&index_path)?)?;
 
+    let config = config::load(&root)?;
+    let (Some(name), Some(email)) = (config.user_name, config.user_email) else {
+        anyhow::bail!(
+            "Set who you are first:\n  proto config user.name \"Your Name\"\n  proto config user.email you@example.com"
+        );
+    };
+
     // Build and compare tree against HEAD before committing
     let tree = Tree::from_index(index);
     let head_tree = load_head_tree(&root)?;
@@ -32,20 +41,26 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
         anyhow::bail!("No changes to commit");
     }
 
-    let tree_hash = tree.hash()?;
-    tree.store(&root)?;
+    let tree_hash = tree.store(&root)?;
     println!("Created tree {}", tree_hash);
 
     // Get identity and sign the commit payload
     let id = network::get_or_create_identity(&root)?;
-    let timestamp = Utc::now().timestamp() as u64;
+    let now = Local::now();
+    let me = Person {
+        name,
+        email,
+        key: Some(hex::encode(id.verifying_key().to_bytes())),
+        time: now.timestamp(),
+        offset: now.offset().local_minus_utc() / 60,
+    };
 
     // Resolve current HEAD (parent commit + active branch, if any)
     let (parent_opt, branch_opt) = resolve_head(&root)?;
     let parents: Vec<String> = parent_opt.into_iter().collect();
 
     // Create and store commit
-    let commit = Commit::create_signed(tree_hash, parents, &id, timestamp, message.clone())?;
+    let commit = Commit::create_signed(tree_hash, parents, me.clone(), me, &id, message.clone())?;
 
     let commit_hash = commit.store(&root)?;
     println!("Created commit {}", commit_hash);
@@ -80,7 +95,13 @@ pub(crate) fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
         .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
 
     // Signature already verified by read_verified_commit
-    println!("Signature valid for author {}", commit.author);
+    println!(
+        "Signature valid for key {}",
+        commit.committer.key.as_deref().unwrap_or_default()
+    );
+    if commit.author.key.is_none() {
+        println!("The author has no key: authorship is the signer's claim.");
+    }
 
     // Verify tree hash
     let tree = read_verified_tree(root, &commit.tree)

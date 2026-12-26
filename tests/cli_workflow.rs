@@ -35,6 +35,13 @@ impl TempRepo {
             .expect("failed to spawn ProtoVCS binary")
     }
 
+    /// A new repository with the identity that commits require.
+    fn init(&self) {
+        self.run_ok(&["init"]);
+        self.run_ok(&["config", "user.name", "Test User"]);
+        self.run_ok(&["config", "user.email", "test@example.com"]);
+    }
+
     fn run_ok(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(
@@ -85,7 +92,7 @@ impl Drop for TempRepo {
 #[test]
 fn init_is_idempotent_and_preserves_head() {
     let repo = TempRepo::new("init-idempotent");
-    repo.run_ok(&["init"]);
+    repo.init();
     assert!(repo.path().join(".protovcs/objects").is_dir());
     assert!(repo.path().join(".protovcs/refs/heads").is_dir());
     assert_eq!(
@@ -98,7 +105,7 @@ fn init_is_idempotent_and_preserves_head() {
     // Point HEAD to a custom branch and confirm re-running init does not clobber it.
     let custom_head = "ref: refs/heads/custom\n";
     fs::write(repo.path().join(".protovcs/HEAD"), custom_head).unwrap();
-    repo.run_ok(&["init"]);
+    repo.init();
     assert_eq!(
         fs::read_to_string(repo.path().join(".protovcs/HEAD")).unwrap(),
         custom_head
@@ -108,7 +115,7 @@ fn init_is_idempotent_and_preserves_head() {
 #[test]
 fn status_and_commit_lifecycle_stay_clean() {
     let repo = TempRepo::new("status-commit");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     let empty_status = repo.run_ok(&["status"]);
     assert!(empty_status.contains("On branch main"));
@@ -145,7 +152,7 @@ fn status_and_commit_lifecycle_stay_clean() {
 #[test]
 fn log_shows_reverse_chronological_history_and_oneline() {
     let repo = TempRepo::new("log-history");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("a.txt", b"v1");
     repo.run_ok(&["add", "a.txt"]);
@@ -171,7 +178,7 @@ fn log_shows_reverse_chronological_history_and_oneline() {
 #[test]
 fn reset_restore_and_directory_deletion_staging() {
     let repo = TempRepo::new("reset-restore-dir");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("sub/keep.txt", b"keep-v1");
     repo.write("sub/drop.txt", b"drop-v1");
@@ -212,7 +219,7 @@ fn reset_restore_and_directory_deletion_staging() {
 #[test]
 fn branch_checkout_dirty_guard_and_untracked_protection() {
     let repo = TempRepo::new("branch-checkout");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("a.txt", b"base");
     repo.run_ok(&["add", "a.txt"]);
@@ -267,7 +274,7 @@ fn branch_checkout_dirty_guard_and_untracked_protection() {
 #[test]
 fn tampered_commit_missing_object_and_head_escape_are_errors() {
     let repo = TempRepo::new("integrity");
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.write("a.txt", b"hello");
     repo.run_ok(&["add", "a.txt"]);
     repo.run_ok(&["commit", "-m", "one"]);
@@ -281,15 +288,13 @@ fn tampered_commit_missing_object_and_head_escape_are_errors() {
         .join(".protovcs/objects")
         .join(&hash[..2])
         .join(&hash[2..]);
-    let original = fs::read_to_string(&obj).unwrap();
-    fs::write(&obj, original.replace("\"one\"", "\"TAMPERED\"")).unwrap();
+    fs::write(&obj, b"TAMPERED").unwrap();
     let tamper_err = repo.run_err(&["log", "--oneline"]);
     assert!(
-        tamper_err.contains("Corrupt commit object") || tamper_err.contains("signature"),
+        tamper_err.contains("Corrupt object"),
         "tampered commit must fail log, got: {tamper_err}"
     );
 
-    fs::write(&obj, original).unwrap();
     fs::remove_file(&obj).unwrap();
     let missing_err = repo.run_err(&["status"]);
     assert!(
@@ -310,7 +315,7 @@ fn tampered_commit_missing_object_and_head_escape_are_errors() {
 #[test]
 fn whoami_prints_deterministic_ed25519_pubkey() {
     let repo = TempRepo::new("whoami");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     let key1 = repo.run_ok(&["whoami"]).trim().to_string();
     let key2 = repo.run_ok(&["whoami"]).trim().to_string();
@@ -321,7 +326,7 @@ fn whoami_prints_deterministic_ed25519_pubkey() {
 #[test]
 fn deleting_every_file_can_be_committed() {
     let repo = TempRepo::new("delete-all");
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.run_err(&["commit", "-m", "empty"]);
 
     repo.write("a.txt", b"1");
@@ -349,7 +354,7 @@ fn executable_bit_is_committed_and_survives_checkout() {
     let mode = || fs::metadata(&script).expect("stat").permissions().mode() & 0o777;
     let chmod = |m| fs::set_permissions(&script, fs::Permissions::from_mode(m)).expect("chmod");
 
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.write("run.sh", b"#!/bin/sh\n");
     repo.write("private", b"p");
     chmod(0o644);
@@ -378,4 +383,32 @@ fn executable_bit_is_committed_and_survives_checkout() {
     // An unchanged file keeps its own permissions across checkouts.
     let other = fs::metadata(repo.path().join("private")).expect("stat");
     assert_eq!(other.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn commit_needs_identity_and_cat_reads_objects() {
+    let repo = TempRepo::new("identity-cat");
+    repo.run_ok(&["init"]);
+    repo.write("dir/a.txt", b"hello\n");
+    repo.run_ok(&["add", "."]);
+    assert!(repo.run_err(&["commit", "-m", "x"]).contains("user.name"));
+    repo.run_err(&["config", "user.name", "bad<name"]);
+    repo.init();
+    repo.run_ok(&["commit", "-m", "first"]);
+
+    let log = repo.run_ok(&["log"]);
+    assert!(log.contains("Test User <test@example.com>"));
+    let id = String::from_utf8_lossy(&repo.read(".protovcs/refs/heads/main")).trim().to_string();
+    let commit = repo.run_ok(&["cat", &id]);
+    let tree = commit.lines().next().and_then(|l| l.strip_prefix("tree ")).expect("tree line");
+    let listing = repo.run_ok(&["cat", tree]);
+    assert!(listing.contains("40000") && listing.contains("dir"));
+}
+
+#[test]
+fn repository_in_another_format_is_refused() {
+    let repo = TempRepo::new("old-format");
+    repo.write(".protovcs/HEAD", b"ref: refs/heads/main\n");
+    assert!(repo.run_err(&["status"]).contains("format"));
+    assert!(repo.run_err(&["init"]).contains("format"));
 }

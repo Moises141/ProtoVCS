@@ -1,15 +1,41 @@
+//! Objects are stored as zlib(`<type> <length>\0<content>`). The ID is the
+//! SHA-256 of the bytes before compression, so it covers type and length.
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Limits recursion when reading trees.
+const MAX_TREE_DEPTH: usize = 256;
+const MODE_FILE: &str = "100644";
+const MODE_EXEC: &str = "100755";
+const MODE_DIR: &str = "40000";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Blob,
+    Tree,
+    Commit,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Blob => "blob",
+            Kind::Tree => "tree",
+            Kind::Commit => "commit",
+        }
+    }
+}
 
 /// Normalize a 64-character SHA-256 hex digest to lowercase.
 pub fn normalize_hash(hash: &str) -> Result<String> {
@@ -82,66 +108,77 @@ pub fn resolve_head(root: &Path) -> Result<(Option<String>, Option<String>)> {
     }
 }
 
-fn read_object_bytes(root: &Path, hash: &str) -> Result<Vec<u8>> {
+fn frame(kind: Kind, content: &[u8]) -> Vec<u8> {
+    let mut raw = format!("{} {}\0", kind.name(), content.len()).into_bytes();
+    raw.extend_from_slice(content);
+    raw
+}
+
+pub fn object_id(kind: Kind, content: &[u8]) -> String {
+    hex::encode(Sha256::digest(frame(kind, content)))
+}
+
+/// The blob ID a file would have, computed without loading it all into memory.
+pub fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut hasher = Sha256::new();
+    hasher.update(format!("blob {}\0", len));
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Read any object, checking its ID, type header and length.
+pub fn read_object(root: &Path, hash: &str) -> Result<(Kind, Vec<u8>)> {
     let hash = normalize_hash(hash)?;
     let path = object_path(root, &hash)?;
     if !path.exists() {
         bail!("Missing object {}", hash);
     }
-    fs::read(&path).with_context(|| format!("Failed to read object {}", hash))
+    let compressed = fs::read(&path).with_context(|| format!("Failed to read object {}", hash))?;
+    let mut raw = Vec::new();
+    ZlibDecoder::new(compressed.as_slice())
+        .read_to_end(&mut raw)
+        .with_context(|| format!("Corrupt object {}: cannot decompress", hash))?;
+    if hex::encode(Sha256::digest(&raw)) != hash {
+        bail!("Corrupt object {}: content does not match its ID", hash);
+    }
+    let nul = raw
+        .iter()
+        .position(|&b| b == 0)
+        .with_context(|| format!("Corrupt object {}: no header", hash))?;
+    let content = raw.split_off(nul + 1);
+    let kind = [Kind::Blob, Kind::Tree, Kind::Commit]
+        .into_iter()
+        .find(|k| raw == format!("{} {}\0", k.name(), content.len()).as_bytes())
+        .with_context(|| format!("Corrupt object {}: bad header", hash))?;
+    Ok((kind, content))
 }
 
-/// Load a tree object and confirm its canonical hash matches `hash`.
-pub fn read_verified_tree(root: &Path, hash: &str) -> Result<Tree> {
-    let hash = normalize_hash(hash)?;
-    let bytes = read_object_bytes(root, &hash)?;
-    let tree: Tree = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Corrupt tree object: {}", hash))?;
-    let actual = tree.hash()?;
-    if actual != hash {
+fn read_typed(root: &Path, hash: &str, expected: Kind) -> Result<Vec<u8>> {
+    let (kind, content) = read_object(root, hash)?;
+    if kind != expected {
         bail!(
-            "Corrupt tree object {}: expected hash {}, got {}",
+            "Corrupt {} object {}: it is a {}",
+            expected.name(),
             hash,
-            hash,
-            actual
+            kind.name()
         );
     }
-    Ok(tree)
+    Ok(content)
 }
 
-/// Load a commit object, confirm its hash, and verify the author signature.
-pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
-    let hash = normalize_hash(hash)?;
-    let bytes = read_object_bytes(root, &hash)?;
-    let commit: Commit = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Corrupt commit object: {}", hash))?;
-    let actual = commit.hash()?;
-    if actual != hash {
-        bail!(
-            "Corrupt commit object {}: expected hash {}, got {}",
-            hash,
-            hash,
-            actual
-        );
-    }
-    commit.verify_signature()?;
-    Ok(commit)
+pub fn read_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    read_typed(root, hash, Kind::Blob)
 }
 
-/// Compute the SHA-256 hex digest of a file using streaming I/O.
-pub fn hash_file(path: &Path) -> Result<String> {
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut hasher = Sha256::new();
-    io::copy(&mut reader, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Persist a serializable content-addressed object safely across threads and platforms.
-/// Uses a unique temporary file per write and skips overwriting an already-present object.
-fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> {
-    let path = object_path(root, hash)?;
+/// Compress and store an object atomically. An existing copy is verified.
+pub fn write_object(root: &Path, kind: Kind, content: &[u8]) -> Result<String> {
+    let hash = object_id(kind, content);
+    let path = object_path(root, &hash)?;
     if path.exists() {
-        return Ok(());
+        read_typed(root, &hash, kind)?;
+        return Ok(hash);
     }
 
     let obj_dir = path
@@ -149,14 +186,16 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
         .ok_or_else(|| anyhow::anyhow!("object path has no parent directory"))?;
     fs::create_dir_all(obj_dir)?;
 
-    let bytes = serde_json::to_vec(value)?;
-    let pid = std::process::id();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&frame(kind, content))?;
+    let bytes = encoder.finish()?;
+
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_path = obj_dir.join(format!(".tmp-{}-{}-{}-{}", hash, pid, nanos, seq));
+    let tmp_path = obj_dir.join(format!(".tmp-{}-{}-{}", std::process::id(), nanos, seq));
 
     let write_res = (|| -> io::Result<()> {
         let mut tmp_file = OpenOptions::new()
@@ -164,28 +203,18 @@ fn write_object<T: Serialize>(root: &Path, hash: &str, value: &T) -> Result<()> 
             .create_new(true)
             .open(&tmp_path)?;
         tmp_file.write_all(&bytes)?;
-        tmp_file.flush()?;
-        Ok(())
+        tmp_file.sync_all()
     })();
 
-    if let Err(err) = write_res {
+    if let Err(err) = write_res.and_then(|()| fs::rename(&tmp_path, &path)) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    match fs::rename(&tmp_path, &path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            // Content-addressed objects are immutable; if another writer won the race
-            // (including on platforms where rename does not overwrite), treat it as success.
-            if path.exists() {
-                Ok(())
-            } else {
-                Err(err.into())
-            }
+        // Another writer may have stored the same object first.
+        if !path.exists() {
+            return Err(err.into());
         }
+        read_typed(root, &hash, kind)?;
     }
+    Ok(hash)
 }
 
 /// The staging area: maps relative file paths to their SHA-256 object hashes.
@@ -234,16 +263,101 @@ pub fn set_executable(path: &Path, executable: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A tree object records a snapshot of the index (path → blob hash).
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// A snapshot as a flat list of paths. On disk it is one tree object per folder.
+#[derive(Debug, Default)]
 pub struct Tree {
     pub entries: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub executable: BTreeSet<String>,
 }
 
+/// One line of a stored tree object.
+pub struct TreeEntry {
+    pub mode: &'static str,
+    pub name: String,
+    pub id: String,
+}
+
+enum Node {
+    File(&'static str, String),
+    Dir(BTreeMap<String, Node>),
+}
+
+fn encode_dir(
+    dir: &BTreeMap<String, Node>,
+    save: &mut dyn FnMut(&[u8]) -> Result<String>,
+) -> Result<String> {
+    let mut content = Vec::new();
+    for (name, node) in dir {
+        let (mode, id) = match node {
+            Node::File(mode, id) => (*mode, id.clone()),
+            Node::Dir(children) => (MODE_DIR, encode_dir(children, save)?),
+        };
+        content.extend_from_slice(format!("{} {}\0", mode, name).as_bytes());
+        content.extend_from_slice(&hex::decode(normalize_hash(&id)?)?);
+    }
+    save(&content)
+}
+
+/// Parse one tree object, accepting only the form `encode_dir` writes.
+pub fn parse_tree(content: &[u8]) -> Result<Vec<TreeEntry>> {
+    let mut entries: Vec<TreeEntry> = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let nul = rest.iter().position(|&b| b == 0).context("truncated entry")?;
+        let text = std::str::from_utf8(&rest[..nul]).context("name is not UTF-8")?;
+        let (mode, name) = text.split_once(' ').context("entry has no mode")?;
+        let mode = [MODE_FILE, MODE_EXEC, MODE_DIR]
+            .into_iter()
+            .find(|m| *m == mode)
+            .context("unknown file mode")?;
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            bail!("invalid name {:?}", name);
+        }
+        if entries.last().is_some_and(|e| e.name.as_str() >= name) {
+            bail!("entries are not sorted and unique");
+        }
+        let id = rest.get(nul + 1..nul + 33).context("truncated ID")?;
+        entries.push(TreeEntry {
+            mode,
+            name: name.to_string(),
+            id: hex::encode(id),
+        });
+        rest = &rest[nul + 33..];
+    }
+    Ok(entries)
+}
+
+fn flatten(root: &Path, hash: &str, prefix: &str, depth: usize, tree: &mut Tree) -> Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        bail!("Tree is nested too deeply");
+    }
+    let content = read_typed(root, hash, Kind::Tree)?;
+    let entries =
+        parse_tree(&content).with_context(|| format!("Corrupt tree object {}", hash))?;
+    if depth > 0 && entries.is_empty() {
+        bail!("Corrupt tree object {}: empty folder", hash);
+    }
+    for entry in entries {
+        let path = format!("{}{}", prefix, entry.name);
+        if entry.mode == MODE_DIR {
+            flatten(root, &entry.id, &format!("{}/", path), depth + 1, tree)?;
+        } else {
+            if entry.mode == MODE_EXEC {
+                tree.executable.insert(path.clone());
+            }
+            tree.entries.insert(path, entry.id);
+        }
+    }
+    Ok(())
+}
+
+pub fn read_verified_tree(root: &Path, hash: &str) -> Result<Tree> {
+    let mut tree = Tree::default();
+    flatten(root, hash, "", 0, &mut tree)?;
+    Ok(tree)
+}
+
 impl Tree {
-    /// Build a Tree from the current index.
     pub fn from_index(index: Index) -> Self {
         let mut executable = index.executable;
         executable.retain(|p| index.entries.contains_key(p));
@@ -253,154 +367,282 @@ impl Tree {
         }
     }
 
-    /// Compute the deterministic SHA-256 hash of this tree's canonical JSON.
-    pub fn hash(&self) -> Result<String> {
-        // Sort keys so the hash is deterministic regardless of insertion order.
-        let mut sorted: Vec<(&String, &String)> = self.entries.iter().collect();
-        sorted.sort_by_key(|(k, _)| *k);
-        // Trees without executables hash exactly as they did before modes existed.
-        let canonical = if self.executable.is_empty() {
-            serde_json::to_string(&sorted)
-        } else {
-            serde_json::to_string(&(&sorted, &self.executable))
+    fn folders(&self) -> Result<BTreeMap<String, Node>> {
+        let mut top = BTreeMap::new();
+        for (path, id) in &self.entries {
+            let mut parts: Vec<&str> = path.split('/').collect();
+            let name = parts.pop().unwrap_or_default();
+            let mut dir = &mut top;
+            for part in parts {
+                let node = dir
+                    .entry(part.to_string())
+                    .or_insert_with(|| Node::Dir(BTreeMap::new()));
+                dir = match node {
+                    Node::Dir(children) => children,
+                    Node::File(..) => bail!("'{}' is both a file and a folder", part),
+                };
+            }
+            let mode = if self.executable.contains(path) {
+                MODE_EXEC
+            } else {
+                MODE_FILE
+            };
+            if dir
+                .insert(name.to_string(), Node::File(mode, id.clone()))
+                .is_some()
+            {
+                bail!("'{}' is both a file and a folder", path);
+            }
         }
-            .map_err(|e| anyhow::anyhow!("tree serialization failed: {}", e))?;
-        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
+        Ok(top)
     }
 
-    /// Persist the tree as a loose object under `.protovcs/objects/<hash[..2]>/<hash[2..]>`.
+    /// The ID of the top-level tree object, without writing anything.
+    #[cfg(test)]
+    pub fn hash(&self) -> Result<String> {
+        encode_dir(&self.folders()?, &mut |c| Ok(object_id(Kind::Tree, c)))
+    }
+
+    /// Write one tree object per folder and return the top-level ID.
     pub fn store(&self, root: &Path) -> Result<String> {
-        let hash = self.hash()?;
-        write_object(root, &hash, self)?;
-        Ok(hash)
+        encode_dir(&self.folders()?, &mut |c| write_object(root, Kind::Tree, c))
     }
 }
 
-/// A commit object links a tree snapshot to its history and metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Who wrote or committed a change. Name and email are claims made by the
+/// signer. Only the key can be proven.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Person {
+    pub name: String,
+    pub email: String,
+    /// Absent for authors imported from elsewhere, who have no ProtoVCS key.
+    pub key: Option<String>,
+    /// Unix time in seconds.
+    pub time: i64,
+    /// Time zone as minutes east of UTC.
+    pub offset: i32,
+}
+
+/// Names and emails must not be able to break the commit format.
+pub fn validate_identity_field(value: &str) -> Result<()> {
+    if value.trim() != value || value.is_empty() || value.contains(['<', '>', '\n', '\r', '\0']) {
+        bail!("Invalid name or email: {:?}", value);
+    }
+    Ok(())
+}
+
+impl Person {
+    fn encode(&self) -> String {
+        let sign = if self.offset < 0 { '-' } else { '+' };
+        let minutes = self.offset.unsigned_abs();
+        format!(
+            "{} <{}> key={} {} {}{:02}{:02}",
+            self.name,
+            self.email,
+            self.key.as_deref().unwrap_or("-"),
+            self.time,
+            sign,
+            minutes / 60,
+            minutes % 60
+        )
+    }
+
+    fn parse(line: &str) -> Result<Self> {
+        let mut parts = line.rsplitn(4, ' ');
+        let mut next = || parts.next().context("incomplete identity line");
+        let zone = next()?;
+        let time = next()?.parse().context("bad time")?;
+        let key = next()?.strip_prefix("key=").context("missing key")?;
+        let (name, email) = next()?
+            .strip_suffix('>')
+            .and_then(|s| s.split_once(" <"))
+            .context("missing email")?;
+        let number: i32 = zone.get(1..).context("bad time zone")?.parse()?;
+        let minutes = number / 100 * 60 + number % 100;
+        let offset = if zone.starts_with('-') { -minutes } else { minutes };
+        validate_identity_field(name)?;
+        validate_identity_field(email)?;
+        if offset.abs() >= 24 * 60 {
+            bail!("bad time zone");
+        }
+        Ok(Person {
+            name: name.to_string(),
+            email: email.to_string(),
+            key: (key != "-").then(|| key.to_string()),
+            time,
+            offset,
+        })
+    }
+}
+
+/// A commit links a snapshot to its history. The committer signs it.
+#[derive(Debug, Clone, Serialize)]
 pub struct Commit {
-    /// Hash of the root Tree object.
     pub tree: String,
-    /// Zero or more parent commit hashes.
     pub parents: Vec<String>,
-    /// Hex-encoded ed25519 public key of the author.
-    pub author: String,
-    /// Unix timestamp (seconds since epoch).
-    pub timestamp: u64,
-    /// Human-readable commit message.
+    pub author: Person,
+    pub committer: Person,
     pub message: String,
-    /// Hex-encoded Ed25519 signature over the unsigned commit payload.
     pub signature: String,
 }
 
-#[derive(Serialize)]
-struct CommitSigningBody<'a> {
-    tree: &'a str,
-    parents: &'a [String],
-    author: &'a str,
-    timestamp: u64,
-    message: &'a str,
-}
-
 impl Commit {
-    /// Bytes signed by the author. The stored object hash also covers `signature`.
-    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
-        let body = CommitSigningBody {
-            tree: &self.tree,
-            parents: &self.parents,
-            author: &self.author,
-            timestamp: self.timestamp,
-            message: &self.message,
-        };
-        let mut bytes = b"PROTOVCS:COMMIT:v1|".to_vec();
-        let serialized = serde_json::to_string(&body)
-            .map_err(|e| anyhow::anyhow!("commit signing serialization failed: {}", e))?;
-        bytes.extend_from_slice(serialized.as_bytes());
-        Ok(bytes)
+    fn headers(&self) -> String {
+        let mut text = format!("tree {}\n", self.tree);
+        for parent in &self.parents {
+            text.push_str(&format!("parent {}\n", parent));
+        }
+        text.push_str(&format!("author {}\n", self.author.encode()));
+        text.push_str(&format!("committer {}\n", self.committer.encode()));
+        text
     }
 
-    /// Create a commit authored and signed by `signing_key`.
-    pub fn create_signed(
-        tree: String,
-        parents: Vec<String>,
-        signing_key: &SigningKey,
-        timestamp: u64,
-        message: String,
-    ) -> Result<Self> {
-        let _ = normalize_hash(&tree)?;
-        for parent in &parents {
-            let _ = normalize_hash(parent)?;
+    fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "PROTOVCS:COMMIT:v2\0{}\n{}",
+            self.headers(),
+            self.message
+        )
+        .into_bytes()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        format!(
+            "{}signature {}\n\n{}",
+            self.headers(),
+            self.signature,
+            self.message
+        )
+        .into_bytes()
+    }
+
+    /// Parse a commit, accepting only the exact form `encode` writes.
+    fn parse(content: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(content).context("commit is not UTF-8")?;
+        let (headers, message) = text.split_once("\n\n").context("no message")?;
+        let mut lines = headers.lines().peekable();
+        let mut field = |name: &str| {
+            lines
+                .next()
+                .and_then(|l| l.strip_prefix(name))
+                .map(str::to_string)
+                .with_context(|| format!("missing {}", name.trim()))
+        };
+        let tree = field("tree ")?;
+        let mut parents = Vec::new();
+        let mut line = field("")?;
+        while let Some(parent) = line.strip_prefix("parent ") {
+            parents.push(parent.to_string());
+            line = field("")?;
         }
-        let mut commit = Commit {
+        let author = Person::parse(line.strip_prefix("author ").context("missing author")?)?;
+        let committer = Person::parse(&field("committer ")?)?;
+        let signature = field("signature ")?;
+        let commit = Commit {
             tree,
             parents,
-            author: hex::encode(signing_key.verifying_key().to_bytes()),
-            timestamp,
-            message,
-            signature: String::new(),
+            author,
+            committer,
+            message: message.to_string(),
+            signature,
         };
-        let signing = commit.signing_bytes()?;
-        commit.signature = hex::encode(signing_key.sign(&signing).to_bytes());
+        if commit.encode() != content {
+            bail!("commit is not in canonical form");
+        }
         Ok(commit)
     }
 
-    /// Verify that `signature` was produced by `author` over the unsigned payload.
-    pub fn verify_signature(&self) -> Result<()> {
-        let author_bytes = hex::decode(&self.author)
-            .map_err(|_| anyhow::anyhow!("Invalid commit author hex"))?;
-        let author_array: [u8; 32] = author_bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("Commit author must be a 32-byte Ed25519 public key"))?;
-        let verifying_key = VerifyingKey::from_bytes(&author_array)
-            .map_err(|_| anyhow::anyhow!("Invalid commit author public key"))?;
+    /// Create a commit signed by the committer. An author key, if present,
+    /// must be the signer's own, so nobody can attribute work to another key.
+    pub fn create_signed(
+        tree: String,
+        parents: Vec<String>,
+        author: Person,
+        committer: Person,
+        signing_key: &SigningKey,
+        message: String,
+    ) -> Result<Self> {
+        let mut commit = Commit {
+            tree,
+            parents,
+            author,
+            committer,
+            message,
+            signature: String::new(),
+        };
+        commit.signature = hex::encode(signing_key.sign(&commit.signing_bytes()).to_bytes());
+        commit.verify_signature()?;
+        Ok(commit)
+    }
 
-        let sig_bytes = hex::decode(&self.signature)
-            .map_err(|_| anyhow::anyhow!("Invalid commit signature hex"))?;
-        let sig_array: [u8; 64] = sig_bytes
+    #[cfg(test)]
+    pub fn for_test(
+        tree: String,
+        parents: Vec<String>,
+        key: &SigningKey,
+        time: i64,
+        message: String,
+    ) -> Result<Self> {
+        let person = Person {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            key: Some(hex::encode(key.verifying_key().to_bytes())),
+            time,
+            offset: 0,
+        };
+        Self::create_signed(tree, parents, person.clone(), person, key, message)
+    }
+
+    pub fn verify_signature(&self) -> Result<()> {
+        for id in std::iter::once(&self.tree).chain(&self.parents) {
+            if normalize_hash(id)? != *id {
+                bail!("Object IDs in commits must be lowercase");
+            }
+        }
+        let key = self
+            .committer
+            .key
+            .as_deref()
+            .context("Commit has no committer key")?;
+        if self.author.key.as_deref().is_some_and(|a| a != key) {
+            bail!("Commit signature cannot vouch for another author's key");
+        }
+        let bytes: [u8; 32] = hex::decode(key)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Committer key must be 32 bytes"))?;
+        if hex::encode(bytes) != key {
+            bail!("Committer key must be lowercase");
+        }
+        let signature: [u8; 64] = hex::decode(&self.signature)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
-        let signature = Signature::from_bytes(&sig_array);
-
-        let signing = self.signing_bytes()?;
-        verifying_key
-            .verify(&signing, &signature)
-            .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
-        let _ = normalize_hash(&self.tree)?;
-        for parent in &self.parents {
-            let _ = normalize_hash(parent)?;
-        }
-        Ok(())
+        VerifyingKey::from_bytes(&bytes)?
+            .verify_strict(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))
     }
 
-    /// Compute the deterministic SHA-256 hash of this commit's canonical JSON.
-    pub fn hash(&self) -> Result<String> {
-        let canonical = serde_json::to_string(self)
-            .map_err(|e| anyhow::anyhow!("commit serialization failed: {}", e))?;
-        Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
+    #[cfg(test)]
+    pub fn hash(&self) -> String {
+        object_id(Kind::Commit, &self.encode())
     }
 
-    /// Persist the commit as a loose object and return its hash.
     pub fn store(&self, root: &Path) -> Result<String> {
         self.verify_signature()?;
-        let hash = self.hash()?;
-        write_object(root, &hash, self)?;
-        Ok(hash)
+        write_object(root, Kind::Commit, &self.encode())
     }
+}
+
+/// Load a commit, checking its ID and signature.
+pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
+    let content = read_typed(root, hash, Kind::Commit)?;
+    let commit =
+        Commit::parse(&content).with_context(|| format!("Corrupt commit object {}", hash))?;
+    commit.verify_signature()?;
+    Ok(commit)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn tree_hash_is_unchanged_without_executables() {
-        let mut tree = super::Tree::default();
-        tree.entries.insert("a".into(), "0".repeat(64));
-        let legacy = format!("[[\"a\",\"{}\"]]", "0".repeat(64));
-        let expected = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(legacy.as_bytes()));
-        assert_eq!(tree.hash().unwrap(), expected);
-        tree.executable.insert("a".into());
-        assert_ne!(tree.hash().unwrap(), expected);
-    }
-
     use super::*;
     use std::sync::Arc;
     use std::thread;
@@ -442,25 +684,96 @@ mod tests {
     }
 
     #[test]
-    fn empty_file_hash_matches_sha256() {
-        let dir = make_temp_dir("empty-hash");
-        let file = dir.join("empty.bin");
-        fs::write(&file, b"").unwrap();
-        assert_eq!(
-            hash_file(&file).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
+    fn file_hash_is_the_blob_id() {
+        let dir = make_temp_dir("blob-id");
+        for data in [Vec::new(), vec![0x5Au8; 2 * 1024 * 1024]] {
+            let file = dir.join("f");
+            fs::write(&file, &data).unwrap();
+            let id = write_object(&dir, Kind::Blob, &data).unwrap();
+            assert_eq!(hash_file(&file).unwrap(), id);
+            assert_eq!(read_blob(&dir, &id).unwrap(), data);
+            let header = format!("blob {}\0", data.len());
+            let framed = [header.as_bytes(), &data].concat();
+            assert_eq!(id, hex::encode(Sha256::digest(framed)));
+        }
+        assert_ne!(object_id(Kind::Blob, b""), object_id(Kind::Tree, b""));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn large_file_hash_matches_sha256() {
-        let dir = make_temp_dir("large-hash");
-        let file = dir.join("large.bin");
-        let data = vec![0x5Au8; 2 * 1024 * 1024]; // 2 MiB
-        fs::write(&file, &data).unwrap();
-        let expected = hex::encode(Sha256::digest(&data));
-        assert_eq!(hash_file(&file).unwrap(), expected);
+    fn nested_tree_roundtrips_and_reuses_folders() {
+        let dir = make_temp_dir("nested");
+        let mut tree = Tree::default();
+        for path in ["a", "sub/b", "sub/deep/c"] {
+            tree.entries.insert(path.into(), "b".repeat(64));
+        }
+        tree.executable.insert("sub/b".into());
+        let id = tree.store(&dir).unwrap();
+        assert_eq!(id, tree.hash().unwrap());
+        let read = read_verified_tree(&dir, &id).unwrap();
+        assert_eq!(read.entries, tree.entries);
+        assert_eq!(read.executable, tree.executable);
+
+        let top = |id: &str| parse_tree(&read_typed(&dir, id, Kind::Tree).unwrap()).unwrap();
+        let before = top(&id);
+        tree.entries.insert("a".into(), "c".repeat(64));
+        let after = top(&tree.store(&dir).unwrap());
+        assert_eq!(before[1].name, "sub");
+        assert_eq!(before[1].id, after[1].id);
+
+        tree.entries.insert("a/clash".into(), "c".repeat(64));
+        assert!(tree.hash().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_canonical_trees_are_rejected() {
+        let id = [1u8; 32];
+        let entry = |text: &str| [text.as_bytes(), &[0], &id].concat();
+        assert!(parse_tree(&entry("100644 ok")).is_ok());
+        for bad in ["100600 a", "100644 ..", "100644 a/b", "100644 "] {
+            assert!(parse_tree(&entry(bad)).is_err(), "{bad}");
+        }
+        let unsorted = [entry("100644 b"), entry("100644 a")].concat();
+        assert!(parse_tree(&unsorted).is_err());
+        assert!(parse_tree(&entry("100644 a")[..20]).is_err());
+    }
+
+    #[test]
+    fn commits_roundtrip_and_cannot_claim_another_key() {
+        let dir = make_temp_dir("commit");
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let commit = Commit::for_test(
+            "a".repeat(64),
+            vec!["b".repeat(64), "c".repeat(64)],
+            &key,
+            5,
+            "title\n\nbody\n".into(),
+        )
+        .unwrap();
+        let id = commit.store(&dir).unwrap();
+        let read = read_verified_commit(&dir, &id).unwrap();
+        assert_eq!(read.encode(), commit.encode());
+        assert_eq!(read.hash(), id);
+
+        let mut imported = commit.author.clone();
+        imported.key = None;
+        imported.offset = -330;
+        let mut forged = commit.author.clone();
+        forged.key = Some("d".repeat(64));
+        let sign = |author: Person| {
+            Commit::create_signed(
+                "a".repeat(64),
+                vec![],
+                author,
+                commit.committer.clone(),
+                &key,
+                "m".into(),
+            )
+        };
+        let imported_id = sign(imported.clone()).unwrap().store(&dir).unwrap();
+        assert_eq!(read_verified_commit(&dir, &imported_id).unwrap().author, imported);
+        assert!(sign(forged).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -484,9 +797,7 @@ mod tests {
             assert_eq!(h.join().unwrap(), expected_hash);
         }
 
-        let obj_path = object_path(&dir, &expected_hash).unwrap();
-        let parsed: Tree = serde_json::from_slice(&fs::read(obj_path).unwrap()).unwrap();
-        assert_eq!(parsed.hash().unwrap(), expected_hash);
+        assert_eq!(read_verified_tree(&dir, &expected_hash).unwrap().entries.len(), 1);
         let _ = fs::remove_dir_all(&*dir);
     }
 
@@ -526,17 +837,14 @@ mod tests {
         entries.insert("a.txt".to_string(), "b".repeat(64));
         let tree = Tree { entries, ..Default::default() };
         let tree_hash = tree.store(&dir).unwrap();
-        let commit = Commit::create_signed(tree_hash.clone(), vec![], &key, 1, "ok".into()).unwrap();
+        let commit = Commit::for_test(tree_hash.clone(), vec![], &key, 1, "ok".into()).unwrap();
         let commit_hash = commit.store(&dir).unwrap();
 
-        let commit_path = object_path(&dir, &commit_hash).unwrap();
-        let mut tampered = commit.clone();
-        tampered.message = "TAMPERED".into();
-        fs::write(&commit_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        // Replacing either file on disk must be detected.
+        for id in [&commit_hash, &tree_hash] {
+            fs::write(object_path(&dir, id).unwrap(), b"tampered").unwrap();
+        }
         assert!(read_verified_commit(&dir, &commit_hash).is_err());
-
-        let tree_path = object_path(&dir, &tree_hash).unwrap();
-        fs::write(&tree_path, br#"{"entries":{"a.txt":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}"#).unwrap();
         assert!(read_verified_tree(&dir, &tree_hash).is_err());
         let _ = fs::remove_dir_all(&dir);
     }

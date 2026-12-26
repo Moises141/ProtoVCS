@@ -26,14 +26,14 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 ## Now
 
 - [x] Record the executable bit (patch 4)
-- [ ] Split `main.rs` into modules, with no change in behavior
+- [x] Split `main.rs` into modules, with no change in behavior
 
 ## Milestone 1: new object format
 
-- [ ] Typed `blob`, `tree` and `commit` objects, hashing exactly the stored bytes
-- [ ] File mode in each tree entry
-- [ ] Commit author and committer with name, email and timezone
-- [ ] Remove compatibility code for older formats
+- [x] Typed `blob`, `tree` and `commit` objects, hashing exactly the stored bytes
+- [x] File mode in each tree entry
+- [x] Commit author and committer with name, email and timezone
+- [x] Remove compatibility code for older formats
 
 ## Milestone 2: trust lives in the repository
 

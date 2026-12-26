@@ -48,7 +48,7 @@ fn commit_snapshot(root: &Path, files: &[(&str, &[u8])], message: &str) -> Strin
     let tree_hash = tree.store(root).unwrap();
     let (parent, branch) = resolve_head(root).unwrap();
     let id = network::get_or_create_identity(root).unwrap();
-    let commit = Commit::create_signed(
+    let commit = Commit::for_test(
         tree_hash,
         parent.into_iter().collect(),
         &id,
@@ -111,7 +111,7 @@ fn checkout_handles_file_dir_transition() {
     let tree_hash = Tree::from_index(idx).store(&root).unwrap();
     let (parent, _) = resolve_head(&root).unwrap();
     let id = network::get_or_create_identity(&root).unwrap();
-    let c2 = Commit::create_signed(
+    let c2 = Commit::for_test(
         tree_hash,
         parent.into_iter().collect(),
         &id,

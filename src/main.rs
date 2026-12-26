@@ -1,5 +1,6 @@
 mod client;
 mod commands;
+mod config;
 mod fsutil;
 mod log;
 mod network;
@@ -11,6 +12,9 @@ use clap::{Parser, Subcommand};
 use anyhow::Context;
 use anyhow::Result;
 use crate::client::check_http_response;
+use crate::commands::cat::cmd_cat;
+use crate::repo::check_format;
+use crate::repo::FORMAT;
 use crate::client::fetch_challenge;
 use crate::commands::add::cmd_add;
 use crate::commands::branch::cmd_branch_in_repo;
@@ -38,6 +42,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     Init,
+    /// Read or set user.name and user.email for this repository
+    Config {
+        key: String,
+        value: Option<String>,
+    },
+    /// Print any object in readable form
+    Cat {
+        id: String,
+    },
     Add { paths: Vec<PathBuf> },
     Commit {
         /// The commit message (can be multi-word)
@@ -126,16 +139,22 @@ async fn main() -> Result<()> {
         Commands::Init => {
             let root = std::env::current_dir()?;
             let proto_dir = root.join(".protovcs");
+            if proto_dir.join("HEAD").exists() {
+                check_format(&root)?;
+            }
             fs::create_dir_all(proto_dir.join("objects"))?;
             fs::create_dir_all(proto_dir.join("refs/heads"))?;
             let head_path = proto_dir.join("HEAD");
             if !head_path.exists() {
                 fs::write(&head_path, "ref: refs/heads/main\n")?;
             }
+            fs::write(proto_dir.join("format"), FORMAT)?;
             println!("Initialized empty ProtoVCS repository.");
             Ok(())
         }
         Commands::Add { paths } => cmd_add(paths),
+        Commands::Config { key, value } => config::command(&find_repo_root()?, &key, value),
+        Commands::Cat { id } => cmd_cat(&find_repo_root()?, &id),
         Commands::Commit { message } => cmd_commit(message),
         Commands::Reset { paths } => {
             let root = find_repo_root()?;
