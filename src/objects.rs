@@ -25,6 +25,8 @@ pub enum Kind {
     Blob,
     Tree,
     Commit,
+    Members,
+    Decision,
 }
 
 impl Kind {
@@ -33,6 +35,8 @@ impl Kind {
             Kind::Blob => "blob",
             Kind::Tree => "tree",
             Kind::Commit => "commit",
+            Kind::Members => "members",
+            Kind::Decision => "decision",
         }
     }
 }
@@ -148,7 +152,7 @@ pub fn read_object(root: &Path, hash: &str) -> Result<(Kind, Vec<u8>)> {
         .position(|&b| b == 0)
         .with_context(|| format!("Corrupt object {}: no header", hash))?;
     let content = raw.split_off(nul + 1);
-    let kind = [Kind::Blob, Kind::Tree, Kind::Commit]
+    let kind = [Kind::Blob, Kind::Tree, Kind::Commit, Kind::Members, Kind::Decision]
         .into_iter()
         .find(|k| raw == format!("{} {}\0", k.name(), content.len()).as_bytes())
         .with_context(|| format!("Corrupt object {}: bad header", hash))?;

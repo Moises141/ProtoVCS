@@ -37,18 +37,18 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 ## Milestone 2: trust lives in the repository
 
-- [ ] Signed, versioned member list, started by the repository creator as the first Gate
-- [ ] Each change to the list approved under the previous one
-- [ ] Voting that counts only established members
-- [ ] `verify` checks the whole history against these rules
+- [x] Signed, versioned member list, started by the repository creator as the first Gate
+- [x] Each change to the list approved under the previous one
+- [x] Voting that counts only established members
+- [x] `verify` checks the whole history against these rules
 
 ## Milestone 3: collaborate
 
 Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved commit is rejected.
 
 - [ ] Sync commits and branches between nodes (replaces single-file push)
-- [ ] Proposals that anyone can submit
-- [ ] Gate approval required to move `main`
+- [x] Proposals that anyone can submit
+- [x] Gate approval required to move `main`
 - [ ] `diff`, so Gates can review
 - [ ] Merge commits and `merge`
 

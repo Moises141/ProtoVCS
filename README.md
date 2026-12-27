@@ -103,6 +103,48 @@ ProtoVCS config user.email you@example.com
 
 Repositories from earlier versions are not supported. Move `.protovcs` aside, run `init` again, and copy `identity.key` back to keep your identity.
 
+## Members
+
+The Host creates a signed member list and is its first Gate:
+
+```bash
+ProtoVCS members init
+ProtoVCS members propose --add <public_key> -o change.txt
+ProtoVCS members sign change.txt     # each signing Gate
+ProtoVCS members apply change.txt
+ProtoVCS members show
+
+# Until syncing exists, share the list as a file
+ProtoVCS members export -o members.json
+ProtoVCS members import members.json --trust <root_id>   # --trust the first time
+```
+
+- Changes need more than half of the current Gates. With exactly one removal and at least two other Gates, the removed Gate is not counted.
+- The Host is always a Gate. `propose --host <key>` hands the role over, signed by both.
+- In an emergency, `propose --reset-reason "..."` lets the Host alone replace the Gates. Software cannot judge what counts as an emergency, so every reset stays visible in the history.
+- `members fork --reason "..."` starts a new root of trust from the same history.
+
+Back up `.protovcs/identity.key` offline: whoever holds the Host key is the Host.
+
+## Proposals
+
+Work and commit offline as much as you like. To get changes into a community's `main`:
+
+```bash
+ProtoVCS proposal export my-branch -o change.json   # contributor
+ProtoVCS proposal import change.json                # community copy
+ProtoVCS proposal show <id>
+ProtoVCS proposal vote <id>                         # or --reject --comment "why"
+ProtoVCS proposal merge <id>
+ProtoVCS proposal verify
+```
+
+- A vote covers one exact commit and its history. New commits are a new proposal.
+- Anyone may vote. Only Gates are counted, and more than half must approve.
+- `proposal create` proposes a branch of the repository you are in.
+- Votes travel inside proposal files: export after voting, then import to combine them.
+- `merge` is fast-forward only. If `main` moved, build on it and propose again.
+
 ## Networking Usage
 
 ```bash

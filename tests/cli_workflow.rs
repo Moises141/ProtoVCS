@@ -412,3 +412,128 @@ fn repository_in_another_format_is_refused() {
     assert!(repo.run_err(&["status"]).contains("format"));
     assert!(repo.run_err(&["init"]).contains("format"));
 }
+
+#[test]
+fn gates_change_by_majority_across_copies() {
+    let host = TempRepo::new("members-host");
+    let other = TempRepo::new("members-other");
+    host.init();
+    other.init();
+    host.run_ok(&["members", "init"]);
+    let key = |r: &TempRepo| r.run_ok(&["whoami"]).trim().to_string();
+    let draft = host.path().join("change.txt");
+    let draft = draft.to_str().expect("utf-8 path");
+
+    host.run_ok(&["members", "propose", "--add", &key(&other), "-o", draft]);
+    host.run_err(&["members", "apply", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    host.run_ok(&["members", "apply", draft]);
+    // The same proposal cannot be replayed.
+    host.run_err(&["members", "apply", draft]);
+
+    let shown = host.run_ok(&["members", "show"]);
+    assert!(shown.contains(&key(&other)) && shown.contains("two Gates"));
+
+    // The second Gate joins from an exported copy, pinning the root ID.
+    let bundle = host.path().join("members.json");
+    let bundle = bundle.to_str().expect("utf-8 path");
+    let exported = host.run_ok(&["members", "export", "-o", bundle]);
+    let root_id = exported.trim().rsplit(' ').next().expect("root id").to_string();
+    other.run_err(&["members", "import", bundle]);
+    other.run_err(&["members", "import", bundle, "--trust", &"0".repeat(64)]);
+    other.run_ok(&["members", "import", bundle, "--trust", &root_id]);
+
+    // With two Gates, the Host alone is not enough.
+    let third = "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1";
+    host.run_ok(&["members", "propose", "--add", third, "-o", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    assert!(host.run_err(&["members", "apply", draft]).contains("signatures"));
+    other.run_ok(&["members", "sign", draft]);
+    other.run_ok(&["members", "apply", draft]);
+
+    let newer = other.path().join("newer.json");
+    let newer = newer.to_str().expect("utf-8 path");
+    other.run_ok(&["members", "export", "-o", newer]);
+    host.run_ok(&["members", "import", newer]);
+    assert!(host.run_ok(&["members", "show"]).contains(third));
+    // An older copy cannot roll the list back.
+    assert!(host.run_err(&["members", "import", bundle]).contains("older"));
+
+    // The emergency reset works, and stays visible in the history.
+    host.run_ok(&["members", "propose", "--reset-reason", "key lost", "--remove", third, "-o", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    host.run_ok(&["members", "apply", draft]);
+    assert!(host.run_ok(&["members", "show"]).contains("reset key lost"));
+
+    host.run_ok(&["members", "fork", "--reason", "new direction"]);
+    assert!(host.run_ok(&["members", "show"]).contains("fork new direction"));
+}
+
+#[test]
+fn community_votes_on_work_done_offline() {
+    let host = TempRepo::new("vote-host");
+    let dev = TempRepo::new("vote-dev");
+    host.init();
+    dev.init();
+    host.run_ok(&["members", "init"]);
+    let head = |r: &TempRepo, b: &str| {
+        String::from_utf8_lossy(&r.read(&format!(".protovcs/refs/heads/{b}"))).trim().to_string()
+    };
+    let file = |r: &TempRepo, n: &str| r.path().join(n).to_str().expect("utf-8").to_string();
+
+    // The first version of main also needs approval.
+    host.write("a.txt", b"one\n");
+    host.run_ok(&["add", "a.txt"]);
+    host.run_ok(&["commit", "-m", "base"]);
+    let base = head(&host, "main");
+    host.run_ok(&["proposal", "create"]);
+    assert!(host.run_err(&["proposal", "merge", &base]).contains("approvals"));
+    host.run_ok(&["proposal", "vote", &base]);
+    host.run_ok(&["proposal", "merge", &base]);
+
+    // A contributor takes a copy and works freely.
+    let base_file = file(&host, "base.json");
+    host.run_ok(&["proposal", "export", &base, "-o", &base_file]);
+    let members = file(&host, "members.json");
+    let out = host.run_ok(&["members", "export", "-o", &members]);
+    let root_id = out.trim().rsplit(' ').next().expect("root").to_string();
+    dev.run_ok(&["members", "import", &members, "--trust", &root_id]);
+    dev.run_ok(&["proposal", "import", &base_file]);
+    dev.run_ok(&["checkout", &base]);
+    dev.run_ok(&["branch", "work"]);
+    dev.run_ok(&["checkout", "work"]);
+    for (n, text) in [("first", "two\n"), ("second", "three\n")] {
+        dev.write("a.txt", text.as_bytes());
+        dev.run_ok(&["add", "a.txt"]);
+        dev.run_ok(&["commit", "-m", n]);
+    }
+    let tip = head(&dev, "work");
+    let change = file(&dev, "change.json");
+    dev.run_ok(&["proposal", "export", "work", "-o", &change]);
+
+    // Importing changes nothing, and a non-Gate vote does not count.
+    host.run_ok(&["proposal", "import", &change]);
+    assert_eq!(head(&host, "main"), base);
+    dev.run_ok(&["proposal", "import", &change]);
+    assert!(dev.run_ok(&["proposal", "vote", &tip]).contains("not counted"));
+    let support = file(&dev, "support.json");
+    dev.run_ok(&["proposal", "export", &tip, "-o", &support]);
+    host.run_ok(&["proposal", "import", &support]);
+    host.run_err(&["proposal", "merge", &tip]);
+
+    let shown = host.run_ok(&["proposal", "show", &tip]);
+    assert!(shown.contains("first") && shown.contains("second"));
+    assert!(shown.contains("modified a.txt") && shown.contains("(community)"));
+
+    host.run_ok(&["proposal", "vote", &tip]);
+    host.run_ok(&["proposal", "merge", &tip[..12]]);
+    assert_eq!(head(&host, "main"), tip);
+    assert_eq!(host.read("a.txt"), b"three\n");
+    assert!(host.run_ok(&["proposal", "verify"]).contains("2 approved"));
+
+    // Moving main by hand is detected.
+    host.write("a.txt", b"sneaky\n");
+    host.run_ok(&["add", "a.txt"]);
+    host.run_ok(&["commit", "-m", "unapproved"]);
+    assert!(host.run_err(&["proposal", "verify"]).contains("approved"));
+}

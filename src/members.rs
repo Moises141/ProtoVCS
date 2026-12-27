@@ -1,0 +1,572 @@
+//! The signed member list. Each version is a `members` object that points to
+//! the one before it, and is checked against the rules of that earlier version.
+//!
+//! - `genesis`: signed by the Host, who is also the first Gate.
+//! - `change`: signed by more than half of the previous Gates. When exactly one
+//!   Gate is removed and at least two others remain, the removed Gate is not
+//!   counted. The Host cannot be removed.
+//! - `handover`: the Host passes the role on. Both the old and new Host sign.
+//! - `reset`: the emergency override. The Host alone replaces the Gates and
+//!   must give a reason.
+//! - `fork`: a new Host starts over from an existing history. It becomes a new
+//!   root of trust, and people choose whether to follow it.
+
+use crate::fsutil::write_file_atomic;
+use crate::network::get_or_create_identity;
+use crate::objects::{normalize_hash, read_object, write_object, Kind};
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const HEAD_FILE: &str = ".protovcs/refs/members";
+/// The genesis or fork record this copy of the repository trusts.
+const ROOT_FILE: &str = ".protovcs/trust_root";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Genesis,
+    Change,
+    Handover,
+    Reset,
+    Fork,
+}
+
+impl Action {
+    const ALL: [Action; 5] = [
+        Action::Genesis,
+        Action::Change,
+        Action::Handover,
+        Action::Reset,
+        Action::Fork,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Action::Genesis => "genesis",
+            Action::Change => "change",
+            Action::Handover => "handover",
+            Action::Reset => "reset",
+            Action::Fork => "fork",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub previous: Option<String>,
+    pub action: Action,
+    pub time: i64,
+    pub host: String,
+    pub gates: BTreeSet<String>,
+    pub reason: Option<String>,
+    pub signatures: BTreeMap<String, String>,
+}
+
+fn verifying_key(key: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = hex::decode(key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("A key must be 32 bytes"))?;
+    let parsed = VerifyingKey::from_bytes(&bytes)?;
+    if hex::encode(bytes) != key || parsed.is_weak() {
+        bail!("Not a valid lowercase public key: {}", key);
+    }
+    Ok(parsed)
+}
+
+fn public_hex(key: &SigningKey) -> String {
+    hex::encode(key.verifying_key().to_bytes())
+}
+
+impl Record {
+    fn body(&self) -> String {
+        let mut text = format!(
+            "previous {}\naction {}\ntime {}\nhost {}\n",
+            self.previous.as_deref().unwrap_or("none"),
+            self.action.name(),
+            self.time,
+            self.host
+        );
+        for gate in &self.gates {
+            text.push_str(&format!("gate {}\n", gate));
+        }
+        if let Some(reason) = &self.reason {
+            text.push_str(&format!("reason {}\n", reason));
+        }
+        text
+    }
+
+    pub fn encode(&self) -> String {
+        let mut text = self.body();
+        for (key, signature) in &self.signatures {
+            text.push_str(&format!("signature {} {}\n", key, signature));
+        }
+        text
+    }
+
+    /// Parse a record, accepting only the exact form `encode` writes.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut previous = None;
+        let (mut action, mut time, mut host, mut reason) = (None, None, None, None);
+        let mut gates = BTreeSet::new();
+        let mut signatures = BTreeMap::new();
+        for line in text.lines() {
+            let (field, value) = line.split_once(' ').context("Malformed member list")?;
+            match field {
+                "previous" if value == "none" => previous = None,
+                "previous" => previous = Some(normalize_hash(value)?),
+                "action" => action = Action::ALL.into_iter().find(|a| a.name() == value),
+                "time" => time = value.parse().ok(),
+                "host" => host = Some(value.to_string()),
+                "gate" => {
+                    gates.insert(value.to_string());
+                }
+                "reason" => reason = Some(value.to_string()),
+                "signature" => {
+                    let (key, sig) = value.split_once(' ').context("Malformed signature")?;
+                    signatures.insert(key.to_string(), sig.to_string());
+                }
+                _ => bail!("Unknown field in member list: {}", field),
+            }
+        }
+        let record = Record {
+            previous,
+            action: action.context("Member list has no valid action")?,
+            time: time.context("Member list has no valid time")?,
+            host: host.context("Member list has no host")?,
+            gates,
+            reason,
+            signatures,
+        };
+        if record.encode() != text {
+            bail!("Member list is not in canonical form");
+        }
+        Ok(record)
+    }
+
+    fn message(&self) -> Vec<u8> {
+        format!("PROTOVCS:MEMBERS:v1\0{}", self.body()).into_bytes()
+    }
+
+    pub fn sign(&mut self, key: &SigningKey) {
+        let signature = hex::encode(key.sign(&self.message()).to_bytes());
+        self.signatures.insert(public_hex(key), signature);
+    }
+
+    /// Keys with a valid signature. Any invalid signature rejects the record.
+    fn signers(&self) -> Result<BTreeSet<&str>> {
+        let message = self.message();
+        self.signatures
+            .iter()
+            .map(|(key, signature)| {
+                let bytes: [u8; 64] = hex::decode(signature)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("A signature must be 64 bytes"))?;
+                verifying_key(key)?
+                    .verify_strict(&message, &Signature::from_bytes(&bytes))
+                    .map_err(|_| anyhow::anyhow!("Bad signature from {}", key))?;
+                Ok(key.as_str())
+            })
+            .collect()
+    }
+
+    /// The Gates who vote on this change, and how many of them must sign.
+    pub fn electorate<'a>(&self, previous: &'a Record) -> (BTreeSet<&'a str>, usize) {
+        let mut voters: BTreeSet<&str> = previous.gates.iter().map(String::as_str).collect();
+        let removed: Vec<&String> = previous.gates.difference(&self.gates).collect();
+        if removed.len() == 1 && voters.len() >= 3 {
+            voters.remove(removed[0].as_str());
+        }
+        let needed = voters.len() / 2 + 1;
+        (voters, needed)
+    }
+
+    /// Check this record against the one it replaces.
+    pub fn check(&self, previous: Option<&Record>) -> Result<()> {
+        for key in self.gates.iter().chain([&self.host]) {
+            verifying_key(key)?;
+        }
+        if !self.gates.contains(&self.host) {
+            bail!("The Host is always a Gate and cannot be removed");
+        }
+        if self.reason.as_ref().is_some_and(|r| r.trim().is_empty() || r.contains(['\r', '\n'])) {
+            bail!("A reason must be a single line of text");
+        }
+        if matches!(self.action, Action::Reset | Action::Fork) && self.reason.is_none() {
+            bail!("A {} needs a reason", self.action.name());
+        }
+        let signers = self.signers()?;
+        let signed_by_host = signers.contains(self.host.as_str());
+
+        if matches!(self.action, Action::Genesis | Action::Fork) {
+            let linked = self.previous.is_some();
+            if linked != (self.action == Action::Fork) || !signed_by_host {
+                bail!("Invalid {} record", self.action.name());
+            }
+            return Ok(());
+        }
+
+        let previous = previous.context("Missing the previous member list")?;
+        match self.action {
+            Action::Change => {
+                if self.host != previous.host {
+                    bail!("Changing the Host needs a handover");
+                }
+                let (voters, needed) = self.electorate(previous);
+                let votes = signers.iter().filter(|k| voters.contains(*k)).count();
+                if votes < needed {
+                    bail!("Needs {} Gate signatures, has {}", needed, votes);
+                }
+            }
+            Action::Handover => {
+                let mut expected = previous.gates.clone();
+                expected.remove(&previous.host);
+                expected.insert(self.host.clone());
+                if self.host == previous.host || self.gates != expected {
+                    bail!("A handover may only replace the Host");
+                }
+                if !signed_by_host || !signers.contains(previous.host.as_str()) {
+                    bail!("A handover needs both the old and new Host to sign");
+                }
+            }
+            Action::Reset => {
+                if self.host != previous.host || !signed_by_host {
+                    bail!("Only the Host can reset the Gates");
+                }
+            }
+            Action::Genesis | Action::Fork => {}
+        }
+        Ok(())
+    }
+}
+
+fn read_record(root: &Path, id: &str) -> Result<Record> {
+    let (kind, content) = read_object(root, id)?;
+    if kind != Kind::Members {
+        bail!("Object {} is not a member list", id);
+    }
+    Record::parse(std::str::from_utf8(&content)?)
+}
+
+fn read_ref(root: &Path, file: &str) -> Result<Option<String>> {
+    let path = root.join(file);
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(normalize_hash(fs::read_to_string(path)?.trim())?))
+}
+
+/// The verified history, newest first, ending at the trusted root.
+pub fn history(root: &Path) -> Result<Vec<(String, Record)>> {
+    let head = read_ref(root, HEAD_FILE)?
+        .context("No member list yet. Run `members init`, or `members import` to join one.")?;
+    let trusted = read_ref(root, ROOT_FILE)?.context("No trusted root is recorded")?;
+    history_from(root, head, &trusted)
+}
+
+/// Verify every record from `id` back to the trusted root.
+fn history_from(root: &Path, mut id: String, trusted: &str) -> Result<Vec<(String, Record)>> {
+    let mut records = Vec::new();
+    loop {
+        let record = read_record(root, &id)?;
+        let previous = match (&record.previous, record.action) {
+            (Some(p), action) if action != Action::Fork => Some(read_record(root, p)?),
+            _ => None,
+        };
+        record
+            .check(previous.as_ref())
+            .with_context(|| format!("Invalid member list {}", id))?;
+        let next = record.previous.clone();
+        let is_root = matches!(record.action, Action::Genesis | Action::Fork);
+        records.push((id.clone(), record));
+        if is_root {
+            if id != trusted {
+                bail!("The member list does not start at the trusted root {}", trusted);
+            }
+            return Ok(records);
+        }
+        id = next.context("Member list history is broken")?;
+    }
+}
+
+fn store(root: &Path, record: &Record) -> Result<String> {
+    let id = write_object(root, Kind::Members, record.encode().as_bytes())?;
+    write_file_atomic(&root.join(HEAD_FILE), id.as_bytes())?;
+    if matches!(record.action, Action::Genesis | Action::Fork) {
+        write_file_atomic(&root.join(ROOT_FILE), id.as_bytes())?;
+    }
+    Ok(id)
+}
+
+/// Write the verified history to a file, oldest first, for another copy.
+pub fn export(root: &Path, output: &Path) -> Result<()> {
+    let records = history(root)?;
+    let texts: Vec<String> = records.iter().rev().map(|(_, r)| r.encode()).collect();
+    fs::write(output, serde_json::to_vec_pretty(&texts)?)?;
+    println!("Exported. Trusted root: {}", records[records.len() - 1].0);
+    Ok(())
+}
+
+/// Take in an exported history. The first time, `trust` must be the root ID,
+/// obtained from someone you trust rather than from the file itself.
+pub fn import(root: &Path, file: &Path, trust: Option<String>) -> Result<()> {
+    let texts: Vec<String> = serde_json::from_slice(&fs::read(file)?)?;
+    let mut head = None;
+    for text in &texts {
+        Record::parse(text)?;
+        head = Some(write_object(root, Kind::Members, text.as_bytes())?);
+    }
+    let head = head.context("The file holds no member list")?;
+
+    let pinned = read_ref(root, ROOT_FILE)?;
+    let trusted = match &trust {
+        Some(id) => normalize_hash(id)?,
+        None => pinned
+            .clone()
+            .context("First import: pass --trust <root ID>, confirmed with the Host")?,
+    };
+    let records = history_from(root, head.clone(), &trusted)?;
+
+    // Under the same root, a list may only move forward.
+    if let Some(current) = read_ref(root, HEAD_FILE)? {
+        if pinned.as_ref() == Some(&trusted) && !records.iter().any(|(id, _)| *id == current) {
+            bail!("The file is older than, or diverges from, your member list");
+        }
+    }
+    write_file_atomic(&root.join(ROOT_FILE), trusted.as_bytes())?;
+    write_file_atomic(&root.join(HEAD_FILE), head.as_bytes())?;
+    println!("Member list imported and verified.");
+    Ok(())
+}
+
+fn new_record(previous: Option<String>, action: Action, host: String) -> Record {
+    Record {
+        previous,
+        action,
+        time: Utc::now().timestamp(),
+        gates: BTreeSet::from([host.clone()]),
+        host,
+        reason: None,
+        signatures: BTreeMap::new(),
+    }
+}
+
+const BACKUP_NOTE: &str = "Back up .protovcs/identity.key somewhere offline. \
+Whoever holds it is the Host, and it cannot be recovered if lost.";
+
+pub fn init(root: &Path) -> Result<()> {
+    if read_ref(root, HEAD_FILE)?.is_some() {
+        bail!("This repository already has a member list");
+    }
+    let key = get_or_create_identity(root)?;
+    let mut record = new_record(None, Action::Genesis, public_hex(&key));
+    record.sign(&key);
+    record.check(None)?;
+    let id = store(root, &record)?;
+    println!("You are the Host and first Gate.\nTrusted root: {}\n{}", id, BACKUP_NOTE);
+    Ok(())
+}
+
+pub fn fork(root: &Path, reason: String) -> Result<()> {
+    let previous = history(root)?.remove(0).0;
+    let key = get_or_create_identity(root)?;
+    let mut record = new_record(Some(previous), Action::Fork, public_hex(&key));
+    record.reason = Some(reason);
+    record.sign(&key);
+    record.check(None)?;
+    let id = store(root, &record)?;
+    println!("Forked. You are the Host.\nNew trusted root: {}\n{}", id, BACKUP_NOTE);
+    Ok(())
+}
+
+pub struct Proposal {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub host: Option<String>,
+    pub reset_reason: Option<String>,
+}
+
+/// Write an unsigned change to a file, to be passed around for signatures.
+pub fn propose(root: &Path, proposal: Proposal, output: PathBuf) -> Result<()> {
+    let (id, current) = history(root)?.remove(0);
+    let action = match (&proposal.host, &proposal.reset_reason) {
+        (Some(_), Some(_)) => bail!("A handover and a reset are separate changes"),
+        (Some(_), None) if !proposal.add.is_empty() || !proposal.remove.is_empty() => {
+            bail!("A handover may only replace the Host")
+        }
+        (Some(_), None) => Action::Handover,
+        (None, Some(_)) => Action::Reset,
+        (None, None) => Action::Change,
+    };
+    let mut record = new_record(Some(id), action, current.host.clone());
+    record.gates = current.gates.clone();
+    record.reason = proposal.reset_reason;
+    if let Some(host) = proposal.host {
+        verifying_key(&host)?;
+        record.gates.remove(&current.host);
+        record.gates.insert(host.clone());
+        record.host = host;
+    }
+    for key in proposal.add {
+        verifying_key(&key)?;
+        record.gates.insert(key);
+    }
+    for key in proposal.remove {
+        if !record.gates.remove(&key) {
+            bail!("Not a Gate: {}", key);
+        }
+    }
+    if !record.gates.contains(&record.host) {
+        bail!("The Host cannot be removed");
+    }
+    if record.gates == current.gates && action != Action::Reset {
+        bail!("Nothing would change");
+    }
+    fs::write(&output, record.encode())?;
+    println!("Wrote {:?}. Each signer runs `members sign`, then `members apply`.", output);
+    Ok(())
+}
+
+fn load_draft(root: &Path, file: &Path) -> Result<(Record, Record)> {
+    let record = Record::parse(&fs::read_to_string(file)?)?;
+    let (id, current) = history(root)?.remove(0);
+    if record.previous.as_deref() != Some(id.as_str())
+        || matches!(record.action, Action::Genesis | Action::Fork)
+    {
+        bail!("This proposal is not based on the current member list");
+    }
+    Ok((record, current))
+}
+
+/// Show what a proposal does, then add this node's signature to it.
+pub fn sign(root: &Path, file: &Path) -> Result<()> {
+    let (mut record, current) = load_draft(root, file)?;
+    println!("Action: {}", record.action.name());
+    for key in record.gates.difference(&current.gates) {
+        println!("  + gate {}", key);
+    }
+    for key in current.gates.difference(&record.gates) {
+        println!("  - gate {}", key);
+    }
+    if record.host != current.host {
+        println!("  new host {}", record.host);
+    }
+    if let Some(reason) = &record.reason {
+        println!("  reason: {}", reason);
+    }
+    let key = get_or_create_identity(root)?;
+    let me = public_hex(&key);
+    if !current.gates.contains(&me) && record.host != me {
+        bail!("Only a Gate or an incoming Host can sign this");
+    }
+    record.sign(&key);
+    fs::write(file, record.encode())?;
+    println!("Signed. {} signature(s) so far.", record.signatures.len());
+    Ok(())
+}
+
+pub fn apply(root: &Path, file: &Path) -> Result<()> {
+    let (record, current) = load_draft(root, file)?;
+    record.check(Some(&current))?;
+    let id = store(root, &record)?;
+    println!("Member list updated: {}", id);
+    Ok(())
+}
+
+pub fn show(root: &Path) -> Result<()> {
+    let records = history(root)?;
+    let (_, current) = &records[0];
+    let (root_id, _) = &records[records.len() - 1];
+    println!("Trusted root: {}", root_id);
+    println!("Host: {}", current.host);
+    for gate in &current.gates {
+        println!("Gate: {}", gate);
+    }
+    if current.gates.len() == 2 {
+        println!("Warning: with two Gates both must agree. Consider adding a third.");
+    }
+    println!("History (verified):");
+    for (id, record) in &records {
+        let reason = record.reason.as_deref().unwrap_or("");
+        println!("  {} {} {}", &id[..8], record.action.name(), reason);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn key(n: u8) -> SigningKey {
+        SigningKey::from_bytes(&[n; 32])
+    }
+
+    fn record(action: Action, gates: &[u8], signers: &[u8]) -> Record {
+        let previous = (action != Action::Genesis).then(|| "0".repeat(64));
+        let mut r = new_record(previous, action, public_hex(&key(1)));
+        r.gates = gates.iter().map(|&n| public_hex(&key(n))).collect();
+        for &n in signers {
+            r.sign(&key(n));
+        }
+        r
+    }
+
+    #[test]
+    fn changes_need_a_majority_of_previous_gates() {
+        let three = record(Action::Genesis, &[1, 2, 3], &[1]);
+        let add = |signers: &[u8]| record(Action::Change, &[1, 2, 3, 4], signers).check(Some(&three));
+        assert!(add(&[1]).is_err());
+        assert!(add(&[1, 4]).is_err(), "a new Gate cannot vote itself in");
+        assert!(add(&[2, 3]).is_ok());
+    }
+
+    #[test]
+    fn a_removed_gate_is_not_counted_only_when_two_others_remain() {
+        let two = record(Action::Genesis, &[1, 2], &[1]);
+        assert!(record(Action::Change, &[1], &[1]).check(Some(&two)).is_err());
+        let three = record(Action::Genesis, &[1, 2, 3], &[1]);
+        assert!(record(Action::Change, &[1, 2], &[1, 2]).check(Some(&three)).is_ok());
+        assert!(record(Action::Change, &[1, 2], &[1, 3]).check(Some(&three)).is_err());
+    }
+
+    #[test]
+    fn host_cannot_be_removed_and_only_host_can_reset() {
+        let three = record(Action::Genesis, &[1, 2, 3], &[1]);
+        assert!(record(Action::Change, &[2, 3], &[2, 3]).check(Some(&three)).is_err());
+
+        let mut reset = record(Action::Reset, &[1], &[2, 3]);
+        reset.reason = Some("Gates are gone".into());
+        reset.signatures.clear();
+        reset.sign(&key(2));
+        assert!(reset.check(Some(&three)).is_err());
+        reset.sign(&key(1));
+        assert!(reset.check(Some(&three)).is_ok());
+        reset.reason = None;
+        assert!(reset.check(Some(&three)).is_err());
+    }
+
+    #[test]
+    fn handover_needs_both_hosts() {
+        let old = record(Action::Genesis, &[1, 2], &[1]);
+        let mut next = record(Action::Handover, &[2, 5], &[]);
+        next.host = public_hex(&key(5));
+        next.sign(&key(1));
+        assert!(next.check(Some(&old)).is_err());
+        next.sign(&key(5));
+        assert!(next.check(Some(&old)).is_ok());
+    }
+
+    #[test]
+    fn edited_records_and_non_canonical_text_are_rejected() {
+        let good = record(Action::Genesis, &[1], &[1]);
+        assert_eq!(Record::parse(&good.encode()).unwrap().encode(), good.encode());
+        assert!(good.check(None).is_ok());
+        let mut edited = good.clone();
+        edited.time += 1;
+        assert!(edited.check(None).is_err());
+        assert!(Record::parse(&format!("{}extra 1\n", good.encode())).is_err());
+    }
+}

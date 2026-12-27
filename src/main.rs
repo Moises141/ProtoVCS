@@ -3,8 +3,10 @@ mod commands;
 mod config;
 mod fsutil;
 mod log;
+mod members;
 mod network;
 mod objects;
+mod proposals;
 mod repo;
 mod status;
 
@@ -52,6 +54,16 @@ enum Commands {
         id: String,
     },
     Add { paths: Vec<PathBuf> },
+    /// Propose changes, vote on them and merge them into main
+    Proposal {
+        #[command(subcommand)]
+        command: ProposalCommand,
+    },
+    /// Manage the signed list of the Host and Gates
+    Members {
+        #[command(subcommand)]
+        command: MembersCommand,
+    },
     Commit {
         /// The commit message (can be multi-word)
         #[arg(short = 'm', long = "message")]
@@ -131,6 +143,124 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum ProposalCommand {
+    /// Propose a branch of this repository
+    Create { branch: Option<String> },
+    /// Write a branch or proposal, with its history and votes, to a file
+    Export {
+        target: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Read a proposal file. No branch changes.
+    Import { file: PathBuf },
+    /// List proposals and their vote counts
+    List,
+    /// Show commits, changed files and votes
+    Show { id: String },
+    /// Approve a proposal, or reject it with --reject
+    Vote {
+        id: String,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Move main to a proposal that a majority of Gates approved
+    Merge { id: String },
+    /// Check that main only moved with approval
+    Verify,
+}
+
+fn cmd_proposal(command: ProposalCommand) -> Result<()> {
+    let root = find_repo_root()?;
+    match command {
+        ProposalCommand::Create { branch } => proposals::create(&root, branch),
+        ProposalCommand::Export { target, output } => proposals::export(&root, target, &output),
+        ProposalCommand::Import { file } => proposals::import(&root, &file),
+        ProposalCommand::List => proposals::list(&root),
+        ProposalCommand::Show { id } => proposals::show(&root, &id),
+        ProposalCommand::Vote { id, reject, comment } => {
+            proposals::vote(&root, &id, !reject, comment)
+        }
+        ProposalCommand::Merge { id } => proposals::merge(&root, &id),
+        ProposalCommand::Verify => proposals::verify_main(&root),
+    }
+}
+
+#[derive(Subcommand)]
+enum MembersCommand {
+    /// Start the list, with this identity as Host and first Gate
+    Init,
+    /// Show the verified list and its history
+    Show,
+    /// Write the list to a file for another copy
+    Export {
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Read an exported list
+    Import {
+        file: PathBuf,
+        /// Root ID to trust, needed the first time
+        #[arg(long)]
+        trust: Option<String>,
+    },
+    /// Write a change to a file for Gates to sign
+    Propose {
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
+        /// Hand the Host role to this public key
+        #[arg(long)]
+        host: Option<String>,
+        /// Emergency only: the Host alone replaces Gates, giving this reason
+        #[arg(long)]
+        reset_reason: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Review a proposal and add your signature
+    Sign { file: PathBuf },
+    /// Apply a proposal that has enough signatures
+    Apply { file: PathBuf },
+    /// Start over with this identity as Host, keeping the history
+    Fork {
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+fn cmd_members(command: MembersCommand) -> Result<()> {
+    let root = find_repo_root()?;
+    match command {
+        MembersCommand::Init => members::init(&root),
+        MembersCommand::Show => members::show(&root),
+        MembersCommand::Export { output } => members::export(&root, &output),
+        MembersCommand::Import { file, trust } => members::import(&root, &file, trust),
+        MembersCommand::Propose {
+            add,
+            remove,
+            host,
+            reset_reason,
+            output,
+        } => {
+            let proposal = members::Proposal {
+                add,
+                remove,
+                host,
+                reset_reason,
+            };
+            members::propose(&root, proposal, output)
+        }
+        MembersCommand::Sign { file } => members::sign(&root, &file),
+        MembersCommand::Apply { file } => members::apply(&root, &file),
+        MembersCommand::Fork { reason } => members::fork(&root, reason),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -153,6 +283,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Add { paths } => cmd_add(paths),
+        Commands::Members { command } => cmd_members(command),
+        Commands::Proposal { command } => cmd_proposal(command),
         Commands::Config { key, value } => config::command(&find_repo_root()?, &key, value),
         Commands::Cat { id } => cmd_cat(&find_repo_root()?, &id),
         Commands::Commit { message } => cmd_commit(message),
