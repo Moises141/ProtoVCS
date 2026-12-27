@@ -1,5 +1,7 @@
 # ProtoVCS
 
+> **Beta (0.1.0-beta.1).** Try it, break it and report what you find, but keep another copy of your work. See [CHANGELOG.md](CHANGELOG.md) for limits.
+
 ProtoVCS is an experimental decentralized version control system (VCS) built in Rust. Inspired by Git and designed around cryptographic identity, it uses Ed25519 keypairs for signed actions, SHA-256 content-addressed object storage, and community-run approval of changes by a `Host` and `Gate`s.
 
 ## Key Features
@@ -47,27 +49,27 @@ The compiled binary will be available at `target/release/ProtoVCS` (or `target\r
 
 ```bash
 # Initialize a repository
-./target/release/ProtoVCS init
+./target/release/proto init
 
 # Stage files or directories (including deletions inside a directory)
-./target/release/ProtoVCS add .
-./target/release/ProtoVCS status
+./target/release/proto add .
+./target/release/proto status
 
 # Commit staged changes
-./target/release/ProtoVCS commit -m "Initial commit"
+./target/release/proto commit -m "Initial commit"
 
 # View history
-./target/release/ProtoVCS log
-./target/release/ProtoVCS log --oneline
+./target/release/proto log
+./target/release/proto log --oneline
 
 # Unstage or restore files
-./target/release/ProtoVCS reset path/to/file
-./target/release/ProtoVCS restore path/to/file
+./target/release/proto reset path/to/file
+./target/release/proto restore path/to/file
 
 # Create, list, and switch branches (or checkout a 64-char commit hash)
-./target/release/ProtoVCS branch
-./target/release/ProtoVCS branch feature
-./target/release/ProtoVCS checkout feature
+./target/release/proto branch
+./target/release/proto branch feature
+./target/release/proto checkout feature
 ```
 
 ## Excluded Paths
@@ -97,8 +99,8 @@ The committer signs each commit. Names and emails are claims; the key is what ca
 Before your first commit:
 
 ```bash
-ProtoVCS config user.name "Your Name"
-ProtoVCS config user.email you@example.com
+proto config user.name "Your Name"
+proto config user.email you@example.com
 ```
 
 Repositories from earlier versions are not supported. Move `.protovcs` aside, run `init` again, and copy `identity.key` back to keep your identity.
@@ -108,15 +110,15 @@ Repositories from earlier versions are not supported. Move `.protovcs` aside, ru
 The Host creates a signed member list and is its first Gate:
 
 ```bash
-ProtoVCS members init
-ProtoVCS members propose --add <public_key> -o change.txt
-ProtoVCS members sign change.txt     # each signing Gate
-ProtoVCS members apply change.txt
-ProtoVCS members show
+proto members init
+proto members propose --add <public_key> -o change.txt
+proto members sign change.txt     # each signing Gate
+proto members apply change.txt
+proto members show
 
 # Until syncing exists, share the list as a file
-ProtoVCS members export -o members.json
-ProtoVCS members import members.json --trust <root_id>   # --trust the first time
+proto members export -o members.json
+proto members import members.json --trust <root_id>   # --trust the first time
 ```
 
 - Changes need more than half of the current Gates. With exactly one removal and at least two other Gates, the removed Gate is not counted.
@@ -131,12 +133,13 @@ Back up `.protovcs/identity.key` offline: whoever holds the Host key is the Host
 Work and commit offline as much as you like. To get changes into a community's `main`:
 
 ```bash
-ProtoVCS proposal export my-branch -o change.json   # contributor
-ProtoVCS proposal import change.json                # community copy
-ProtoVCS proposal show <id>
-ProtoVCS proposal vote <id>                         # or --reject --comment "why"
-ProtoVCS proposal merge <id>
-ProtoVCS proposal verify
+proto proposal export my-branch -o change.json   # contributor
+proto proposal import change.json                # community copy
+proto proposal show <id>
+proto proposal diff <id>                            # changed lines
+proto proposal vote <id>                         # or --reject --comment "why"
+proto proposal merge <id>
+proto proposal verify
 ```
 
 - A vote covers one exact commit and its history. New commits are a new proposal.
@@ -152,19 +155,19 @@ Anyone can read. Every write is signed, so there are no accounts or logins.
 
 ```bash
 # The Host, in a repository with a member list
-ProtoVCS serve 3333                      # add --bind 0.0.0.0 to accept other machines
+proto serve 3333                      # add --bind 0.0.0.0 to accept other machines
 
 # A contributor
-ProtoVCS clone http://host:3333 project --trust <root_id>
-ProtoVCS push                            # proposes the branch; main does not move
-ProtoVCS pull
+proto clone http://host:3333 project --trust <root_id>
+proto push                            # proposes the branch; main does not move
+proto pull
 
 # A Gate, in their own clone
-ProtoVCS proposal list --remote
-ProtoVCS proposal fetch <id>
-ProtoVCS proposal show <id>
-ProtoVCS proposal vote <id> --remote
-ProtoVCS proposal merge <id> --remote
+proto proposal list --remote
+proto proposal fetch <id>
+proto proposal show <id>
+proto proposal vote <id> --remote
+proto proposal merge <id> --remote
 ```
 
 Get `<root_id>` from somewhere you already trust, such as the project's website. The copy checks member lists, approvals and commits itself.

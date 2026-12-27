@@ -656,6 +656,22 @@ fn print_changes(old: &Tree, new: &Tree) {
     }
 }
 
+/// The lines that merging a proposal would change.
+pub fn diff(root: &Path, prefix: &str) -> Result<()> {
+    let tip = find_proposal(root, prefix)?;
+    let old = match main_tip(root)? {
+        Some(main) => {
+            if !ancestors(root, &tip)?.contains(&main) {
+                println!("Note: not built on the current main, so it cannot be merged as it is.\n");
+            }
+            read_verified_tree(root, &read_verified_commit(root, &main)?.tree)?
+        }
+        None => Tree::default(),
+    };
+    let new = read_verified_tree(root, &read_verified_commit(root, &tip)?.tree)?;
+    crate::diff::trees(root, &old, &new)
+}
+
 /// The new commits, their signers, the changed files and the votes.
 pub fn show(root: &Path, prefix: &str) -> Result<()> {
     let tip = find_proposal(root, prefix)?;

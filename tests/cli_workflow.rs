@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ProtoVCS");
+const BIN: &str = env!("CARGO_BIN_EXE_proto");
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal RAII temporary repository directory that cleans up even on panic.
@@ -688,4 +688,25 @@ fn a_replaced_member_list_cannot_add_approvals() {
     repo.write(".protovcs/refs/decisions", &stale.read(".protovcs/refs/decisions"));
     let err = repo.run_err(&["proposal", "verify"]);
     assert!(err.contains("replaced member list"), "{err}");
+}
+
+#[test]
+fn diff_shows_changed_lines_locally_and_for_proposals() {
+    let repo = community("diff");
+    repo.write("a.txt", b"base\nadded \x1b[2K line\n");
+    let out = repo.run_ok(&["diff"]);
+    assert!(out.contains("+added") && !out.contains('\u{1b}'), "{out:?}");
+    assert!(repo.run_ok(&["diff", "--staged"]).is_empty());
+    repo.run_ok(&["add", "a.txt"]);
+    assert!(repo.run_ok(&["diff"]).is_empty());
+    assert!(repo.run_ok(&["diff", "--staged"]).contains("+added"));
+
+    repo.write("bin", b"\0\x01");
+    repo.run_ok(&["add", "bin"]);
+    repo.run_ok(&["commit", "-m", "more"]);
+    let tip = branch_tip(&repo, "main");
+    repo.run_ok(&["proposal", "create"]);
+    let out = repo.run_ok(&["proposal", "diff", &tip[..8]]);
+    assert!(out.contains("+added") && out.contains("binary"), "{out}");
+    assert!(repo.run_ok(&["--version"]).contains("0.1.0-beta.1"));
 }

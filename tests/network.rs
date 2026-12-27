@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ProtoVCS");
+const BIN: &str = env!("CARGO_BIN_EXE_proto");
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal RAII temporary repository directory that cleans up even on panic.
@@ -106,7 +106,7 @@ impl Drop for Server {
 
 fn serve(repo: &TempRepo) -> Server {
     use std::io::{BufRead, BufReader};
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ProtoVCS"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_proto"))
         .args(["serve", "0"])
         .current_dir(repo.path())
         .stdout(std::process::Stdio::piped())

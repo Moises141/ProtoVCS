@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod diff;
 mod display;
 mod fsutil;
 mod identity;
@@ -33,7 +34,7 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "proto", about = "ProtoVCS - The Decentralized VCS")]
+#[command(name = "proto", version, about = "ProtoVCS - The Decentralized VCS")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -66,6 +67,11 @@ enum Commands {
         /// The commit message (can be multi-word)
         #[arg(short = 'm', long = "message")]
         message: String,
+    },
+    /// Show changed lines that are not staged, or with --staged what is
+    Diff {
+        #[arg(long)]
+        staged: bool,
     },
     Status {
         /// Machine-readable JSON output
@@ -149,6 +155,8 @@ enum ProposalCommand {
         #[arg(long)]
         remote: bool,
     },
+    /// Show the lines a proposal would change on main
+    Diff { id: String },
     /// Download a proposal from the community server
     Fetch { id: String },
     /// Remove a proposal from this repository
@@ -190,6 +198,7 @@ async fn cmd_proposal(command: ProposalCommand) -> Result<()> {
         ProposalCommand::Fetch { id } => remote::fetch(&root, &id).await,
         ProposalCommand::Drop { id } => proposals::drop_proposal(&root, &id),
         ProposalCommand::Show { id } => proposals::show(&root, &id),
+        ProposalCommand::Diff { id } => proposals::diff(&root, &id),
         ProposalCommand::Vote { id, reject, comment, remote: false } => {
             proposals::vote(&root, &id, !reject, comment)
         }
@@ -332,6 +341,7 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_verify(&root, &commit)
         }
+        Commands::Diff { staged } => diff::working(&find_repo_root()?, staged),
         Commands::Status { json } => {
             let root = find_repo_root()
                 .context("Must be inside a ProtoVCS repository to run status")?;
