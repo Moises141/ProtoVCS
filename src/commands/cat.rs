@@ -1,11 +1,11 @@
 use crate::display::{safe, safe_line};
-use crate::objects::{parse_tree, read_object, Kind};
+use crate::objects::{parse_tree, read_object, resolve_id, Kind};
 use anyhow::Result;
 use std::io::Write;
 use std::path::Path;
 
 pub(crate) fn cmd_cat(root: &Path, id: &str) -> Result<()> {
-    let (kind, content) = read_object(root, id)?;
+    let (kind, content) = read_object(root, &resolve_id(root, id, None)?)?;
     let mut out = std::io::stdout().lock();
     if kind == Kind::Tree {
         for entry in parse_tree(&content)? {

@@ -631,3 +631,32 @@ fn hostile_text_cannot_redraw_the_screen() {
         assert!(!out.contains(['\r']) && !out.contains("\u{1b}["), "{args:?}: {out:?}");
     }
 }
+
+#[test]
+fn short_ids_work_like_full_ones() {
+    let repo = community("short-ids");
+    let base = branch_tip(&repo, "main");
+    commit_file(&repo, "a.txt", "next");
+    repo.run_ok(&["checkout", &base[..8]]);
+    assert_eq!(repo.read("a.txt"), b"base");
+    repo.run_ok(&["verify", &base[..8]]);
+    repo.run_ok(&["cat", &base[..8]]);
+    repo.run_err(&["checkout", &base[..3]]);
+    repo.run_err(&["checkout", "zzzzzzzz"]);
+}
+
+#[test]
+fn unrelated_history_is_explained() {
+    let repo = community("unrelated");
+    let other = TempRepo::new("unrelated-dev");
+    other.init();
+    commit_file(&other, "mine.txt", "mine");
+    let tip = branch_tip(&other, "main");
+    let file = repo.path().join("p.json");
+    let file = file.to_str().expect("utf-8");
+    other.run_ok(&["proposal", "export", "main", "-o", file]);
+    repo.run_ok(&["proposal", "import", file]);
+    repo.run_ok(&["proposal", "vote", &tip]);
+    let err = repo.run_err(&["proposal", "merge", &tip]);
+    assert!(err.contains("shares no history"), "{err}");
+}

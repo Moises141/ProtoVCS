@@ -132,6 +132,38 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Turn a full ID, or an unambiguous start of at least 4 characters, into a
+/// full ID. With `kind`, a shortened ID only matches objects of that type.
+pub fn resolve_id(root: &Path, text: &str, kind: Option<Kind>) -> Result<String> {
+    let text = text.to_ascii_lowercase();
+    if text.len() == 64 {
+        return normalize_hash(&text);
+    }
+    if !(4..64).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("'{}' is not an object ID (use at least 4 characters)", text);
+    }
+    let (folder, rest) = text.split_at(2);
+    let mut found = Vec::new();
+    let dir = root.join(".protovcs/objects").join(folder);
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let id = format!("{}{}", folder, name);
+            if name.starts_with(rest)
+                && normalize_hash(&id).is_ok()
+                && kind.is_none_or(|k| read_object(root, &id).is_ok_and(|(found, _)| found == k))
+            {
+                found.push(id);
+            }
+        }
+    }
+    match found.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => bail!("No object starts with '{}'", text),
+        _ => bail!("'{}' is ambiguous. Use more characters.", text),
+    }
+}
+
 /// Read any object, checking its ID, type header and length.
 pub fn read_object(root: &Path, hash: &str) -> Result<(Kind, Vec<u8>)> {
     let hash = normalize_hash(hash)?;

@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use chrono::Local;
 use crate::config;
+use crate::objects::{resolve_id, Kind};
 use crate::display::{safe, safe_line};
 use crate::objects::Person;
 use crate::fsutil::write_file_atomic;
@@ -92,6 +93,7 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
 }
 
 pub(crate) fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
+    let commit_hash = &resolve_id(root, commit_hash, Some(Kind::Commit))?;
     let commit = read_verified_commit(root, commit_hash)
         .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
 

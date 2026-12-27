@@ -442,7 +442,11 @@ pub fn merge(root: &Path, prefix: &str) -> Result<()> {
         bail!("Needs {} Gate approvals, has {}", needed, yes);
     }
     if let Some(base) = &base {
-        if !ancestors(root, &tip)?.contains(base) {
+        let history = ancestors(root, &tip)?;
+        if !history.contains(base) {
+            if ancestors(root, base)?.is_disjoint(&history) {
+                bail!("This proposal shares no history with main. Import main, check it out, and commit your changes on top of it.");
+            }
             bail!("main has moved on. The author must build on the new main and propose again.");
         }
         if *base == tip {

@@ -6,6 +6,8 @@ use crate::fsutil::safe_repo_path;
 use crate::fsutil::write_file_atomic;
 use crate::objects::Index;
 use crate::objects::object_path;
+use crate::objects::resolve_id;
+use crate::objects::Kind;
 use crate::objects::set_executable;
 use crate::objects::validate_branch_name;
 use crate::repo::load_head_tree;
@@ -46,18 +48,14 @@ pub(crate) fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
             format!("ref: refs/heads/{}\n", target),
             format!("Switched to branch '{}'", target),
         )
-    } else if object_path(&canonical_root, target)
-        .map(|p| p.exists())
-        .unwrap_or(false)
-    {
-        let short = target.get(..8).unwrap_or(target);
-        (
-            target.to_string(),
-            format!("{}\n", target),
-            format!("HEAD is now detached at {}", short),
-        )
     } else {
-        anyhow::bail!("Unknown branch or commit: {}", target);
+        let id = resolve_id(&canonical_root, target, Some(Kind::Commit))
+            .with_context(|| format!("Unknown branch or commit: {}", target))?;
+        if !object_path(&canonical_root, &id)?.exists() {
+            anyhow::bail!("Unknown branch or commit: {}", target);
+        }
+        let label = format!("HEAD is now detached at {}", &id[..8]);
+        (id.clone(), format!("{}\n", id), label)
     };
 
     // 2. Load & validate old tree and target tree (all paths & hash formats).
