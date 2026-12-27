@@ -15,14 +15,6 @@ pub fn is_protected_path(rel: &str) -> bool {
         .any(|c| c.eq_ignore_ascii_case(".protovcs") || c.eq_ignore_ascii_case(".git"))
 }
 
-/// Paths ProtoVCS never tracks: VCS metadata, and files pushed by peers into
-/// the root `received/` directory. `add`, `status`, `restore` and `checkout`
-/// all use this, so they cannot disagree.
-pub fn is_excluded_path(rel: &str) -> bool {
-    let first = rel.split(['/', '\\']).next().unwrap_or("");
-    first.eq_ignore_ascii_case("received") || is_protected_path(rel)
-}
-
 #[derive(Debug, Default)]
 pub struct Status {
     pub staged: Vec<Change>,
@@ -135,7 +127,7 @@ fn scan_working_tree(
                 tracked_exec.insert(rel_path.clone());
             }
             tracked_hashes.insert(rel_path, hash);
-        } else if !is_excluded_path(&rel_path) {
+        } else if !is_protected_path(&rel_path) {
             // Files removed from the index but still on disk are untracked,
             // including staged deletions. No need to read or hash them.
             untracked.push(rel_path);

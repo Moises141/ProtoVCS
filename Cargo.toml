@@ -1,7 +1,12 @@
 [package]
 name = "ProtoVCS"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "proto"
+path = "src/main.rs"
 
 [dependencies]
 # VCS Core
@@ -13,6 +18,8 @@ serde_json = "1.0"
 chrono = "0.4"
 sha2 = "0.10"
 hex = "0.4"
+flate2 = "1"
+similar = "2"
 
 # Networking & Auth
 tokio = { version = "1", features = ["full"] }

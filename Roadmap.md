@@ -15,40 +15,39 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 - Local workflow: `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, `checkout`
 - SHA-256 object storage, Ed25519 identities and signed commits
-- Signed, replay-protected requests for join, vote, permissions, push and shutdown
+- Community server: clone, pull, push, vote and merge
 - Path traversal and symlink guards, atomic writes, CI on Ubuntu and Windows
-- Metadata and `received/` excluded from tracking
+- Metadata excluded from tracking
 - Lowercase-only public keys, closing the duplicate-identity vote bypass
 - Deleted files can be committed
-- File push keeps non-ASCII names and rejects unsafe ones
 - Faster, deterministic `status`
 
 ## Now
 
 - [x] Record the executable bit (patch 4)
-- [ ] Split `main.rs` into modules, with no change in behavior
+- [x] Split `main.rs` into modules, with no change in behavior
 
 ## Milestone 1: new object format
 
-- [ ] Typed `blob`, `tree` and `commit` objects, hashing exactly the stored bytes
-- [ ] File mode in each tree entry
-- [ ] Commit author and committer with name, email and timezone
-- [ ] Remove compatibility code for older formats
+- [x] Typed `blob`, `tree` and `commit` objects, hashing exactly the stored bytes
+- [x] File mode in each tree entry
+- [x] Commit author and committer with name, email and timezone
+- [x] Remove compatibility code for older formats
 
 ## Milestone 2: trust lives in the repository
 
-- [ ] Signed, versioned member list, started by the repository creator as the first Gate
-- [ ] Each change to the list approved under the previous one
-- [ ] Voting that counts only established members
-- [ ] `verify` checks the whole history against these rules
+- [x] Signed, versioned member list, started by the repository creator as the first Gate
+- [x] Each change to the list approved under the previous one
+- [x] Voting that counts only established members
+- [x] `verify` checks the whole history against these rules
 
 ## Milestone 3: collaborate
 
 Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved commit is rejected.
 
-- [ ] Sync commits and branches between nodes (replaces single-file push)
-- [ ] Proposals that anyone can submit
-- [ ] Gate approval required to move `main`
+- [x] Sync commits and branches between nodes (replaces single-file push)
+- [x] Proposals that anyone can submit
+- [x] Gate approval required to move `main`
 - [ ] `diff`, so Gates can review
 - [ ] Merge commits and `merge`
 
@@ -62,8 +61,8 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 
 - [ ] Block likely secrets at `add`
 - [ ] Rate limits and storage quotas on public endpoints
-- [ ] TLS, and binding signatures to the server's identity
-- [ ] Release the registry lock before writing to disk
+- [ ] TLS
+- [ ] Download only new history on `pull` and `fetch`
 - [ ] Stricter branch name validation
 - [ ] Clippy in CI
 

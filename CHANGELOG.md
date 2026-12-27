@@ -1,0 +1,20 @@
+# ProtoVCS 0.1.0-beta.1
+
+First beta of version control where a community decides what reaches `main`.
+
+**What works**
+
+- Local commits, branches, checkout, status and line-by-line `diff`
+- Every commit signed with your own key
+- A signed list of the Host and Gates, changed only by majority
+- Proposals that anyone can send and Gates vote on
+- `clone`, `pull` and `push` against a community server
+
+**Before you rely on it**
+
+- This is a beta. Formats may change without a way to upgrade, so keep another copy of your work.
+- It has not had an independent security review.
+- The server speaks plain HTTP. Put it behind a TLS proxy.
+- If `main` moves first, you must redo your changes on top of it. There is no `merge` of divergent work yet.
+- `pull` and `fetch` download the full history every time.
+- There is no import from Git yet.

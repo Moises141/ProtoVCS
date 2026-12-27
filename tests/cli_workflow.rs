@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ProtoVCS");
+const BIN: &str = env!("CARGO_BIN_EXE_proto");
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Minimal RAII temporary repository directory that cleans up even on panic.
@@ -33,6 +33,13 @@ impl TempRepo {
             .args(args)
             .output()
             .expect("failed to spawn ProtoVCS binary")
+    }
+
+    /// A new repository with the identity that commits require.
+    fn init(&self) {
+        self.run_ok(&["init"]);
+        self.run_ok(&["config", "user.name", "Test User"]);
+        self.run_ok(&["config", "user.email", "test@example.com"]);
     }
 
     fn run_ok(&self, args: &[&str]) -> String {
@@ -85,7 +92,7 @@ impl Drop for TempRepo {
 #[test]
 fn init_is_idempotent_and_preserves_head() {
     let repo = TempRepo::new("init-idempotent");
-    repo.run_ok(&["init"]);
+    repo.init();
     assert!(repo.path().join(".protovcs/objects").is_dir());
     assert!(repo.path().join(".protovcs/refs/heads").is_dir());
     assert_eq!(
@@ -98,7 +105,7 @@ fn init_is_idempotent_and_preserves_head() {
     // Point HEAD to a custom branch and confirm re-running init does not clobber it.
     let custom_head = "ref: refs/heads/custom\n";
     fs::write(repo.path().join(".protovcs/HEAD"), custom_head).unwrap();
-    repo.run_ok(&["init"]);
+    repo.init();
     assert_eq!(
         fs::read_to_string(repo.path().join(".protovcs/HEAD")).unwrap(),
         custom_head
@@ -108,7 +115,7 @@ fn init_is_idempotent_and_preserves_head() {
 #[test]
 fn status_and_commit_lifecycle_stay_clean() {
     let repo = TempRepo::new("status-commit");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     let empty_status = repo.run_ok(&["status"]);
     assert!(empty_status.contains("On branch main"));
@@ -145,7 +152,7 @@ fn status_and_commit_lifecycle_stay_clean() {
 #[test]
 fn log_shows_reverse_chronological_history_and_oneline() {
     let repo = TempRepo::new("log-history");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("a.txt", b"v1");
     repo.run_ok(&["add", "a.txt"]);
@@ -171,7 +178,7 @@ fn log_shows_reverse_chronological_history_and_oneline() {
 #[test]
 fn reset_restore_and_directory_deletion_staging() {
     let repo = TempRepo::new("reset-restore-dir");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("sub/keep.txt", b"keep-v1");
     repo.write("sub/drop.txt", b"drop-v1");
@@ -212,7 +219,7 @@ fn reset_restore_and_directory_deletion_staging() {
 #[test]
 fn branch_checkout_dirty_guard_and_untracked_protection() {
     let repo = TempRepo::new("branch-checkout");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     repo.write("a.txt", b"base");
     repo.run_ok(&["add", "a.txt"]);
@@ -267,7 +274,7 @@ fn branch_checkout_dirty_guard_and_untracked_protection() {
 #[test]
 fn tampered_commit_missing_object_and_head_escape_are_errors() {
     let repo = TempRepo::new("integrity");
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.write("a.txt", b"hello");
     repo.run_ok(&["add", "a.txt"]);
     repo.run_ok(&["commit", "-m", "one"]);
@@ -281,15 +288,13 @@ fn tampered_commit_missing_object_and_head_escape_are_errors() {
         .join(".protovcs/objects")
         .join(&hash[..2])
         .join(&hash[2..]);
-    let original = fs::read_to_string(&obj).unwrap();
-    fs::write(&obj, original.replace("\"one\"", "\"TAMPERED\"")).unwrap();
+    fs::write(&obj, b"TAMPERED").unwrap();
     let tamper_err = repo.run_err(&["log", "--oneline"]);
     assert!(
-        tamper_err.contains("Corrupt commit object") || tamper_err.contains("signature"),
+        tamper_err.contains("Corrupt object"),
         "tampered commit must fail log, got: {tamper_err}"
     );
 
-    fs::write(&obj, original).unwrap();
     fs::remove_file(&obj).unwrap();
     let missing_err = repo.run_err(&["status"]);
     assert!(
@@ -310,7 +315,7 @@ fn tampered_commit_missing_object_and_head_escape_are_errors() {
 #[test]
 fn whoami_prints_deterministic_ed25519_pubkey() {
     let repo = TempRepo::new("whoami");
-    repo.run_ok(&["init"]);
+    repo.init();
 
     let key1 = repo.run_ok(&["whoami"]).trim().to_string();
     let key2 = repo.run_ok(&["whoami"]).trim().to_string();
@@ -321,7 +326,7 @@ fn whoami_prints_deterministic_ed25519_pubkey() {
 #[test]
 fn deleting_every_file_can_be_committed() {
     let repo = TempRepo::new("delete-all");
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.run_err(&["commit", "-m", "empty"]);
 
     repo.write("a.txt", b"1");
@@ -349,7 +354,7 @@ fn executable_bit_is_committed_and_survives_checkout() {
     let mode = || fs::metadata(&script).expect("stat").permissions().mode() & 0o777;
     let chmod = |m| fs::set_permissions(&script, fs::Permissions::from_mode(m)).expect("chmod");
 
-    repo.run_ok(&["init"]);
+    repo.init();
     repo.write("run.sh", b"#!/bin/sh\n");
     repo.write("private", b"p");
     chmod(0o644);
@@ -378,4 +383,330 @@ fn executable_bit_is_committed_and_survives_checkout() {
     // An unchanged file keeps its own permissions across checkouts.
     let other = fs::metadata(repo.path().join("private")).expect("stat");
     assert_eq!(other.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn commit_needs_identity_and_cat_reads_objects() {
+    let repo = TempRepo::new("identity-cat");
+    repo.run_ok(&["init"]);
+    repo.write("dir/a.txt", b"hello\n");
+    repo.run_ok(&["add", "."]);
+    assert!(repo.run_err(&["commit", "-m", "x"]).contains("user.name"));
+    repo.run_err(&["config", "user.name", "bad<name"]);
+    repo.init();
+    repo.run_ok(&["commit", "-m", "first"]);
+
+    let log = repo.run_ok(&["log"]);
+    assert!(log.contains("Test User <test@example.com>"));
+    let id = String::from_utf8_lossy(&repo.read(".protovcs/refs/heads/main")).trim().to_string();
+    let commit = repo.run_ok(&["cat", &id]);
+    let tree = commit.lines().next().and_then(|l| l.strip_prefix("tree ")).expect("tree line");
+    let listing = repo.run_ok(&["cat", tree]);
+    assert!(listing.contains("40000") && listing.contains("dir"));
+}
+
+#[test]
+fn repository_in_another_format_is_refused() {
+    let repo = TempRepo::new("old-format");
+    repo.write(".protovcs/HEAD", b"ref: refs/heads/main\n");
+    assert!(repo.run_err(&["status"]).contains("format"));
+    assert!(repo.run_err(&["init"]).contains("format"));
+}
+
+#[test]
+fn gates_change_by_majority_across_copies() {
+    let host = TempRepo::new("members-host");
+    let other = TempRepo::new("members-other");
+    host.init();
+    other.init();
+    host.run_ok(&["members", "init"]);
+    let key = |r: &TempRepo| r.run_ok(&["whoami"]).trim().to_string();
+    let draft = host.path().join("change.txt");
+    let draft = draft.to_str().expect("utf-8 path");
+
+    host.run_ok(&["members", "propose", "--add", &key(&other), "-o", draft]);
+    host.run_err(&["members", "apply", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    host.run_ok(&["members", "apply", draft]);
+    // The same proposal cannot be replayed.
+    host.run_err(&["members", "apply", draft]);
+
+    let shown = host.run_ok(&["members", "show"]);
+    assert!(shown.contains(&key(&other)) && shown.contains("two Gates"));
+
+    // The second Gate joins from an exported copy, pinning the root ID.
+    let bundle = host.path().join("members.json");
+    let bundle = bundle.to_str().expect("utf-8 path");
+    let exported = host.run_ok(&["members", "export", "-o", bundle]);
+    let root_id = exported.trim().rsplit(' ').next().expect("root id").to_string();
+    other.run_err(&["members", "import", bundle]);
+    other.run_err(&["members", "import", bundle, "--trust", &"0".repeat(64)]);
+    other.run_ok(&["members", "import", bundle, "--trust", &root_id]);
+
+    // With two Gates, the Host alone is not enough.
+    let third = "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1";
+    host.run_ok(&["members", "propose", "--add", third, "-o", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    assert!(host.run_err(&["members", "apply", draft]).contains("signatures"));
+    other.run_ok(&["members", "sign", draft]);
+    other.run_ok(&["members", "apply", draft]);
+
+    let newer = other.path().join("newer.json");
+    let newer = newer.to_str().expect("utf-8 path");
+    other.run_ok(&["members", "export", "-o", newer]);
+    host.run_ok(&["members", "import", newer]);
+    assert!(host.run_ok(&["members", "show"]).contains(third));
+    // An older copy cannot roll the list back.
+    assert!(host.run_err(&["members", "import", bundle]).contains("older"));
+
+    // The emergency reset works, and stays visible in the history.
+    host.run_ok(&["members", "propose", "--reset-reason", "key lost", "--remove", third, "-o", draft]);
+    host.run_ok(&["members", "sign", draft]);
+    host.run_ok(&["members", "apply", draft]);
+    assert!(host.run_ok(&["members", "show"]).contains("reset key lost"));
+
+    host.run_ok(&["members", "fork", "--reason", "new direction"]);
+    assert!(host.run_ok(&["members", "show"]).contains("fork new direction"));
+}
+
+#[test]
+fn community_votes_on_work_done_offline() {
+    let host = TempRepo::new("vote-host");
+    let dev = TempRepo::new("vote-dev");
+    host.init();
+    dev.init();
+    host.run_ok(&["members", "init"]);
+    let head = |r: &TempRepo, b: &str| {
+        String::from_utf8_lossy(&r.read(&format!(".protovcs/refs/heads/{b}"))).trim().to_string()
+    };
+    let file = |r: &TempRepo, n: &str| r.path().join(n).to_str().expect("utf-8").to_string();
+
+    // The first version of main also needs approval.
+    host.write("a.txt", b"one\n");
+    host.run_ok(&["add", "a.txt"]);
+    host.run_ok(&["commit", "-m", "base"]);
+    let base = head(&host, "main");
+    host.run_ok(&["proposal", "create"]);
+    assert!(host.run_err(&["proposal", "merge", &base]).contains("approvals"));
+    host.run_ok(&["proposal", "vote", &base]);
+    host.run_ok(&["proposal", "merge", &base]);
+
+    // A contributor takes a copy and works freely.
+    let base_file = file(&host, "base.json");
+    host.run_ok(&["proposal", "export", &base, "-o", &base_file]);
+    let members = file(&host, "members.json");
+    let out = host.run_ok(&["members", "export", "-o", &members]);
+    let root_id = out.trim().rsplit(' ').next().expect("root").to_string();
+    dev.run_ok(&["members", "import", &members, "--trust", &root_id]);
+    dev.run_ok(&["proposal", "import", &base_file]);
+    dev.run_ok(&["checkout", &base]);
+    dev.run_ok(&["branch", "work"]);
+    dev.run_ok(&["checkout", "work"]);
+    for (n, text) in [("first", "two\n"), ("second", "three\n")] {
+        dev.write("a.txt", text.as_bytes());
+        dev.run_ok(&["add", "a.txt"]);
+        dev.run_ok(&["commit", "-m", n]);
+    }
+    let tip = head(&dev, "work");
+    let change = file(&dev, "change.json");
+    dev.run_ok(&["proposal", "export", "work", "-o", &change]);
+
+    // Importing changes nothing, and a non-Gate vote does not count.
+    host.run_ok(&["proposal", "import", &change]);
+    assert_eq!(head(&host, "main"), base);
+    dev.run_ok(&["proposal", "import", &change]);
+    assert!(dev.run_ok(&["proposal", "vote", &tip]).contains("not counted"));
+    let support = file(&dev, "support.json");
+    dev.run_ok(&["proposal", "export", &tip, "-o", &support]);
+    host.run_ok(&["proposal", "import", &support]);
+    host.run_err(&["proposal", "merge", &tip]);
+
+    let shown = host.run_ok(&["proposal", "show", &tip]);
+    assert!(shown.contains("first") && shown.contains("second"));
+    assert!(shown.contains("modified a.txt") && shown.contains("(community)"));
+
+    host.run_ok(&["proposal", "vote", &tip]);
+    host.run_ok(&["proposal", "merge", &tip[..12]]);
+    assert_eq!(head(&host, "main"), tip);
+    assert_eq!(host.read("a.txt"), b"three\n");
+    assert!(host.run_ok(&["proposal", "verify"]).contains("2 approved"));
+
+    // Moving main by hand is detected.
+    host.write("a.txt", b"sneaky\n");
+    host.run_ok(&["add", "a.txt"]);
+    host.run_ok(&["commit", "-m", "unapproved"]);
+    assert!(host.run_err(&["proposal", "verify"]).contains("approved"));
+}
+
+/// A community repository with one Gate and an approved first commit.
+fn community(name: &str) -> TempRepo {
+    let repo = TempRepo::new(name);
+    repo.init();
+    repo.run_ok(&["members", "init"]);
+    commit_file(&repo, "a.txt", "base");
+    approve_and_merge(&repo, "main");
+    repo
+}
+
+fn branch_tip(repo: &TempRepo, branch: &str) -> String {
+    let bytes = repo.read(&format!(".protovcs/refs/heads/{branch}"));
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+fn commit_file(repo: &TempRepo, file: &str, message: &str) {
+    repo.write(file, message.as_bytes());
+    repo.run_ok(&["add", file]);
+    repo.run_ok(&["commit", "-m", message]);
+}
+
+fn approve_and_merge(repo: &TempRepo, branch: &str) {
+    let tip = branch_tip(repo, branch);
+    repo.run_ok(&["proposal", "create", branch]);
+    repo.run_ok(&["proposal", "vote", &tip]);
+    repo.run_ok(&["proposal", "merge", &tip]);
+}
+
+#[test]
+fn merging_still_works_after_one_or_more_forks() {
+    let repo = community("fork-then-merge");
+    for round in ["one", "two"] {
+        repo.run_ok(&["members", "fork", "--reason", "key lost"]);
+        repo.run_ok(&["proposal", "verify"]);
+        commit_file(&repo, "a.txt", round);
+        approve_and_merge(&repo, "main");
+    }
+    assert!(repo.run_ok(&["proposal", "verify"]).contains("3 approved"));
+
+    // An exported list carries the earlier records with it.
+    let copy = TempRepo::new("fork-copy");
+    copy.init();
+    let file = repo.path().join("members.json");
+    let file = file.to_str().expect("utf-8");
+    let out = repo.run_ok(&["members", "export", "-o", file]);
+    let root_id = out.trim().rsplit(' ').next().expect("root").to_string();
+    copy.run_ok(&["members", "import", file, "--trust", &root_id]);
+    copy.run_ok(&["members", "show"]);
+}
+
+#[test]
+fn restore_main_recovers_from_a_direct_commit() {
+    let repo = community("stuck-main");
+    let base = branch_tip(&repo, "main");
+    repo.run_ok(&["branch", "work"]);
+    repo.run_ok(&["checkout", "work"]);
+    commit_file(&repo, "b.txt", "feature");
+    let feature = branch_tip(&repo, "work");
+    repo.run_ok(&["checkout", "main"]);
+    commit_file(&repo, "c.txt", "oops");
+    let oops = branch_tip(&repo, "main");
+
+    repo.run_ok(&["proposal", "create", "work"]);
+    repo.run_ok(&["proposal", "vote", &feature]);
+    assert!(repo.run_err(&["proposal", "merge", &feature]).contains("restore-main"));
+
+    repo.run_ok(&["proposal", "restore-main"]);
+    assert_eq!(branch_tip(&repo, "main"), base);
+    assert_eq!(branch_tip(&repo, &format!("main-backup-{}", &oops[..12])), oops);
+    assert!(!repo.path().join("c.txt").exists());
+    repo.run_ok(&["proposal", "merge", &feature]);
+    repo.run_ok(&["proposal", "verify"]);
+}
+
+#[test]
+fn hostile_text_cannot_redraw_the_screen() {
+    let repo = community("escapes");
+    repo.write("a.txt", b"changed");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "fix\u{1b}[2K\rapprove by 00000000 (Gate)"]);
+    let tip = branch_tip(&repo, "main");
+    repo.run_ok(&["proposal", "create"]);
+    repo.run_ok(&["proposal", "vote", &tip, "--comment", "ok\u{1b}[1A"]);
+    for args in [
+        &["proposal", "show", tip.as_str()][..],
+        &["proposal", "list"],
+        &["log", "--oneline"],
+        &["cat", tip.as_str()],
+    ] {
+        let out = repo.run_ok(args);
+        assert!(!out.contains(['\r']) && !out.contains("\u{1b}["), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn short_ids_work_like_full_ones() {
+    let repo = community("short-ids");
+    let base = branch_tip(&repo, "main");
+    commit_file(&repo, "a.txt", "next");
+    repo.run_ok(&["checkout", &base[..8]]);
+    assert_eq!(repo.read("a.txt"), b"base");
+    repo.run_ok(&["verify", &base[..8]]);
+    repo.run_ok(&["cat", &base[..8]]);
+    repo.run_err(&["checkout", &base[..3]]);
+    repo.run_err(&["checkout", "zzzzzzzz"]);
+}
+
+#[test]
+fn unrelated_history_is_explained() {
+    let repo = community("unrelated");
+    let other = TempRepo::new("unrelated-dev");
+    other.init();
+    commit_file(&other, "mine.txt", "mine");
+    let tip = branch_tip(&other, "main");
+    let file = repo.path().join("p.json");
+    let file = file.to_str().expect("utf-8");
+    other.run_ok(&["proposal", "export", "main", "-o", file]);
+    repo.run_ok(&["proposal", "import", file]);
+    repo.run_ok(&["proposal", "vote", &tip]);
+    let err = repo.run_err(&["proposal", "merge", &tip]);
+    assert!(err.contains("shares no history"), "{err}");
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if !target.exists() {
+            fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn a_replaced_member_list_cannot_add_approvals() {
+    let repo = community("replaced-list");
+    // Someone keeps a copy from before the fork and approves more work in it.
+    let stale = TempRepo::new("replaced-list-stale");
+    copy_dir(repo.path(), stale.path());
+    repo.run_ok(&["members", "fork", "--reason", "key stolen"]);
+    commit_file(&stale, "a.txt", "thief");
+    approve_and_merge(&stale, "main");
+
+    copy_dir(&stale.path().join(".protovcs/objects"), &repo.path().join(".protovcs/objects"));
+    repo.write(".protovcs/refs/decisions", &stale.read(".protovcs/refs/decisions"));
+    let err = repo.run_err(&["proposal", "verify"]);
+    assert!(err.contains("replaced member list"), "{err}");
+}
+
+#[test]
+fn diff_shows_changed_lines_locally_and_for_proposals() {
+    let repo = community("diff");
+    repo.write("a.txt", b"base\nadded \x1b[2K line\n");
+    let out = repo.run_ok(&["diff"]);
+    assert!(out.contains("+added") && !out.contains('\u{1b}'), "{out:?}");
+    assert!(repo.run_ok(&["diff", "--staged"]).is_empty());
+    repo.run_ok(&["add", "a.txt"]);
+    assert!(repo.run_ok(&["diff"]).is_empty());
+    assert!(repo.run_ok(&["diff", "--staged"]).contains("+added"));
+
+    repo.write("bin", b"\0\x01");
+    repo.run_ok(&["add", "bin"]);
+    repo.run_ok(&["commit", "-m", "more"]);
+    let tip = branch_tip(&repo, "main");
+    repo.run_ok(&["proposal", "create"]);
+    let out = repo.run_ok(&["proposal", "diff", &tip[..8]]);
+    assert!(out.contains("+added") && out.contains("binary"), "{out}");
+    assert!(repo.run_ok(&["--version"]).contains("0.1.0-beta.1"));
 }
