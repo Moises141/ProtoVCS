@@ -1,6 +1,7 @@
 mod client;
 mod commands;
 mod config;
+mod display;
 mod fsutil;
 mod log;
 mod members;
@@ -14,6 +15,7 @@ use clap::{Parser, Subcommand};
 use anyhow::Context;
 use anyhow::Result;
 use crate::client::check_http_response;
+use crate::display::safe_line;
 use crate::commands::cat::cmd_cat;
 use crate::repo::check_format;
 use crate::repo::FORMAT;
@@ -171,6 +173,8 @@ enum ProposalCommand {
     Merge { id: String },
     /// Check that main only moved with approval
     Verify,
+    /// Put main back on the approved commit, saving local commits to a branch
+    RestoreMain,
 }
 
 fn cmd_proposal(command: ProposalCommand) -> Result<()> {
@@ -186,6 +190,7 @@ fn cmd_proposal(command: ProposalCommand) -> Result<()> {
         }
         ProposalCommand::Merge { id } => proposals::merge(&root, &id),
         ProposalCommand::Verify => proposals::verify_main(&root),
+        ProposalCommand::RestoreMain => proposals::restore_main(&root),
     }
 }
 
@@ -374,7 +379,7 @@ async fn main() -> Result<()> {
                         status::ChangeType::Modified => "modified: ",
                         status::ChangeType::Deleted => "deleted:  ",
                     };
-                    println!("        {}{}", prefix, change.path);
+                    println!("        {}{}", prefix, safe_line(&change.path));
                 }
             }
 
@@ -389,7 +394,7 @@ async fn main() -> Result<()> {
                         status::ChangeType::Modified => "modified: ",
                         status::ChangeType::Deleted => "deleted:  ",
                     };
-                    println!("        {}{}", prefix, change.path);
+                    println!("        {}{}", prefix, safe_line(&change.path));
                 }
             }
 
@@ -398,7 +403,7 @@ async fn main() -> Result<()> {
                 println!("\nUntracked files:");
                 println!("  (use \"proto add <file>...\" to include in what will be committed)");
                 for path in &status.untracked {
-                    println!("        {}", path);
+                    println!("        {}", safe_line(path));
                 }
             }
 

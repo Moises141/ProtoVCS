@@ -1,5 +1,6 @@
 // src/log.rs
 use anyhow::{bail, Result};
+use crate::display::safe_line;
 use chrono::{FixedOffset, TimeZone};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -86,7 +87,7 @@ pub fn print_log(entries: &[LogEntry], oneline: bool) {
                 _ => String::new(),
             };
             // No ANSI codes in oneline — output is compact and script-friendly.
-            println!("{}{} {}", short, dec, msg);
+            println!("{}{} {}", short, dec, safe_line(msg));
         }
     } else {
         for entry in entries {
@@ -103,14 +104,18 @@ fn print_entry(entry: &LogEntry) {
 
     println!("\x1b[33mcommit {}{}\x1b[0m", entry.hash, decoration);
     let author = &entry.commit.author;
-    println!("Author: {} <{}>", author.name, author.email);
+    println!(
+        "Author: {} <{}>",
+        safe_line(&author.name),
+        safe_line(&author.email)
+    );
     let key = entry.commit.committer.key.as_deref().unwrap_or_default();
     println!("Signed: {}", key);
     let formatted = format_timestamp(author.time, author.offset);
     println!("Date:   {}", formatted);
     println!();
     for line in entry.commit.message.lines() {
-        println!("    {}", line);
+        println!("    {}", safe_line(line));
     }
     println!();
 }

@@ -537,3 +537,97 @@ fn community_votes_on_work_done_offline() {
     host.run_ok(&["commit", "-m", "unapproved"]);
     assert!(host.run_err(&["proposal", "verify"]).contains("approved"));
 }
+
+/// A community repository with one Gate and an approved first commit.
+fn community(name: &str) -> TempRepo {
+    let repo = TempRepo::new(name);
+    repo.init();
+    repo.run_ok(&["members", "init"]);
+    commit_file(&repo, "a.txt", "base");
+    approve_and_merge(&repo, "main");
+    repo
+}
+
+fn branch_tip(repo: &TempRepo, branch: &str) -> String {
+    let bytes = repo.read(&format!(".protovcs/refs/heads/{branch}"));
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+fn commit_file(repo: &TempRepo, file: &str, message: &str) {
+    repo.write(file, message.as_bytes());
+    repo.run_ok(&["add", file]);
+    repo.run_ok(&["commit", "-m", message]);
+}
+
+fn approve_and_merge(repo: &TempRepo, branch: &str) {
+    let tip = branch_tip(repo, branch);
+    repo.run_ok(&["proposal", "create", branch]);
+    repo.run_ok(&["proposal", "vote", &tip]);
+    repo.run_ok(&["proposal", "merge", &tip]);
+}
+
+#[test]
+fn merging_still_works_after_one_or_more_forks() {
+    let repo = community("fork-then-merge");
+    for round in ["one", "two"] {
+        repo.run_ok(&["members", "fork", "--reason", "key lost"]);
+        repo.run_ok(&["proposal", "verify"]);
+        commit_file(&repo, "a.txt", round);
+        approve_and_merge(&repo, "main");
+    }
+    assert!(repo.run_ok(&["proposal", "verify"]).contains("3 approved"));
+
+    // An exported list carries the earlier records with it.
+    let copy = TempRepo::new("fork-copy");
+    copy.init();
+    let file = repo.path().join("members.json");
+    let file = file.to_str().expect("utf-8");
+    let out = repo.run_ok(&["members", "export", "-o", file]);
+    let root_id = out.trim().rsplit(' ').next().expect("root").to_string();
+    copy.run_ok(&["members", "import", file, "--trust", &root_id]);
+    copy.run_ok(&["members", "show"]);
+}
+
+#[test]
+fn restore_main_recovers_from_a_direct_commit() {
+    let repo = community("stuck-main");
+    let base = branch_tip(&repo, "main");
+    repo.run_ok(&["branch", "work"]);
+    repo.run_ok(&["checkout", "work"]);
+    commit_file(&repo, "b.txt", "feature");
+    let feature = branch_tip(&repo, "work");
+    repo.run_ok(&["checkout", "main"]);
+    commit_file(&repo, "c.txt", "oops");
+    let oops = branch_tip(&repo, "main");
+
+    repo.run_ok(&["proposal", "create", "work"]);
+    repo.run_ok(&["proposal", "vote", &feature]);
+    assert!(repo.run_err(&["proposal", "merge", &feature]).contains("restore-main"));
+
+    repo.run_ok(&["proposal", "restore-main"]);
+    assert_eq!(branch_tip(&repo, "main"), base);
+    assert_eq!(branch_tip(&repo, &format!("main-backup-{}", &oops[..12])), oops);
+    assert!(!repo.path().join("c.txt").exists());
+    repo.run_ok(&["proposal", "merge", &feature]);
+    repo.run_ok(&["proposal", "verify"]);
+}
+
+#[test]
+fn hostile_text_cannot_redraw_the_screen() {
+    let repo = community("escapes");
+    repo.write("a.txt", b"changed");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "fix\u{1b}[2K\rapprove by 00000000 (Gate)"]);
+    let tip = branch_tip(&repo, "main");
+    repo.run_ok(&["proposal", "create"]);
+    repo.run_ok(&["proposal", "vote", &tip, "--comment", "ok\u{1b}[1A"]);
+    for args in [
+        &["proposal", "show", tip.as_str()][..],
+        &["proposal", "list"],
+        &["log", "--oneline"],
+        &["cat", tip.as_str()],
+    ] {
+        let out = repo.run_ok(args);
+        assert!(!out.contains(['\r']) && !out.contains("\u{1b}["), "{args:?}: {out:?}");
+    }
+}

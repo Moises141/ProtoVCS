@@ -6,6 +6,7 @@
 //! stored as a `decision` object that anyone can check later.
 
 use crate::commands::checkout::cmd_checkout_in_repo;
+use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
 use crate::members;
 use crate::network::get_or_create_identity;
@@ -171,9 +172,8 @@ fn decision_head(root: &Path) -> Result<Option<String>> {
 /// Check every move of `main` against the member list of its time.
 /// Returns the decisions, newest first.
 fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
-    let mut lists = members::history(root)?;
-    lists.reverse(); // oldest first
-    let root_id = lists[0].0.clone();
+    // Includes lists from before any fork, so older approvals stay checkable.
+    let lists = members::lineage(root)?;
 
     let mut chain = Vec::new();
     let mut next = decision_head(root)?;
@@ -188,20 +188,21 @@ fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
     for (id, decision) in chain.iter().rev() {
         let position = lists
             .iter()
-            .position(|(list, _)| *list == decision.members)
+            .position(|list| list.id == decision.members)
             .with_context(|| format!("Decision {} uses an unknown member list", id))?;
         if position < list_index {
             bail!("Decision {} goes back to an older member list", id);
         }
         list_index = position;
-        let gates = &lists[position].1.gates;
+        let list = &lists[position];
+        let gates = &list.record.gates;
 
         let mut approvals = HashSet::new();
         for vote in &decision.votes {
             vote.verify()?;
             if vote.approve
                 && vote.tip == decision.tip
-                && vote.root == root_id
+                && vote.root == list.root
                 && gates.contains(&vote.voter)
             {
                 approvals.insert(&vote.voter);
@@ -341,7 +342,14 @@ pub fn list(root: &Path) -> Result<()> {
         let commit = read_verified_commit(root, &tip)?;
         let (yes, no, needed) = tally(root, &tip)?;
         let title = commit.message.lines().next().unwrap_or("");
-        println!("{} {}/{} approve, {} reject  {}", &tip[..8], yes, needed, no, title);
+        println!(
+            "{} {}/{} approve, {} reject  {}",
+            &tip[..8],
+            yes,
+            needed,
+            no,
+            safe_line(title)
+        );
     }
     Ok(())
 }
@@ -363,7 +371,7 @@ fn print_changes(old: &Tree, new: &Tree) {
             }
             _ => continue,
         };
-        println!("  {:8} {}", mark, path);
+        println!("  {:8} {}", mark, safe_line(path));
     }
 }
 
@@ -386,8 +394,9 @@ pub fn show(root: &Path, prefix: &str) -> Result<()> {
     for (commit, id) in &commits {
         let title = commit.message.lines().next().unwrap_or("");
         let key = commit.committer.key.as_deref().unwrap_or("");
-        println!("commit {} by {} (key {})", &id[..8], commit.author.name, key);
-        println!("  {}", title);
+        let name = safe_line(&commit.author.name);
+        println!("commit {} by {} (key {})", &id[..8], name, key);
+        println!("  {}", safe_line(title));
     }
     let old = match &base {
         Some(base) => read_verified_tree(root, &read_verified_commit(root, base)?.tree)?,
@@ -404,7 +413,7 @@ pub fn show(root: &Path, prefix: &str) -> Result<()> {
             if vote.approve { "approve" } else { "reject" },
             &vote.voter[..8],
             if gates.contains(&vote.voter) { "(Gate)" } else { "(community)" },
-            vote.comment.escape_debug()
+            safe_line(&vote.comment)
         );
     }
     Ok(())
@@ -445,7 +454,7 @@ pub fn merge(root: &Path, prefix: &str) -> Result<()> {
     if main_ref.exists() {
         let local = normalize_hash(fs::read_to_string(&main_ref)?.trim())?;
         if !ancestors(root, &tip)?.contains(&local) {
-            bail!("Your local main has commits this would drop. Include them in the proposal, or move them to another branch.");
+            bail!("Your local main has commits this would drop. Run `proposal restore-main` to save them to a backup branch.");
         }
     }
     let on_main = resolve_head(root)?.1.as_deref() == Some("main");
@@ -466,6 +475,32 @@ pub fn merge(root: &Path, prefix: &str) -> Result<()> {
         write_file_atomic(&root.join(".protovcs/HEAD"), b"ref: refs/heads/main\n")?;
     }
     println!("main is now {}", tip);
+    Ok(())
+}
+
+/// Put `main` back on the last approved commit, keeping anything that was
+/// committed to it directly on a backup branch.
+pub fn restore_main(root: &Path) -> Result<()> {
+    let approved = main_tip(root)?.context("Nothing has been approved yet")?;
+    let main_ref = root.join(".protovcs/refs/heads/main");
+    let local = normalize_hash(fs::read_to_string(&main_ref)?.trim())?;
+    if local == approved {
+        println!("main is already on the approved commit.");
+        return Ok(());
+    }
+    let backup = format!("main-backup-{}", &local[..12]);
+    write_file_atomic(&root.join(".protovcs/refs/heads").join(&backup), local.as_bytes())?;
+
+    let on_main = resolve_head(root)?.1.as_deref() == Some("main");
+    if on_main {
+        // Refuses to overwrite uncommitted work.
+        cmd_checkout_in_repo(root, &approved)?;
+    }
+    write_file_atomic(&main_ref, approved.as_bytes())?;
+    if on_main {
+        write_file_atomic(&root.join(".protovcs/HEAD"), b"ref: refs/heads/main\n")?;
+    }
+    println!("Saved your commits on '{}'. main is back at {}", backup, approved);
     Ok(())
 }
 

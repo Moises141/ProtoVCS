@@ -143,6 +143,7 @@ ProtoVCS proposal verify
 - Anyone may vote. Only Gates are counted, and more than half must approve.
 - `proposal create` proposes a branch of the repository you are in.
 - Votes travel inside proposal files: export after voting, then import to combine them.
+- If something was committed straight to the community `main`, `proposal restore-main` saves it to a backup branch and returns `main` to the approved commit.
 - `merge` is fast-forward only. If `main` moved, build on it and propose again.
 
 ## Networking Usage

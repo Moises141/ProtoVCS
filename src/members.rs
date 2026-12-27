@@ -11,6 +11,7 @@
 //! - `fork`: a new Host starts over from an existing history. It becomes a new
 //!   root of trust, and people choose whether to follow it.
 
+use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
 use crate::network::get_or_create_identity;
 use crate::objects::{normalize_hash, read_object, write_object, Kind};
@@ -263,11 +264,42 @@ pub fn history(root: &Path) -> Result<Vec<(String, Record)>> {
     let head = read_ref(root, HEAD_FILE)?
         .context("No member list yet. Run `members init`, or `members import` to join one.")?;
     let trusted = read_ref(root, ROOT_FILE)?.context("No trusted root is recorded")?;
-    history_from(root, head, &trusted)
+    history_from(root, head, Some(&trusted))
+}
+
+/// A member list together with the root of trust it belongs to.
+pub struct Listed {
+    pub id: String,
+    pub record: Record,
+    pub root: String,
+}
+
+/// The current history plus what came before any forks, oldest first. The
+/// trusted root links to the earlier records by ID, so they cannot be swapped.
+pub fn lineage(root: &Path) -> Result<Vec<Listed>> {
+    with_earlier(root, history(root)?)
+}
+
+fn with_earlier(root: &Path, mut segment: Vec<(String, Record)>) -> Result<Vec<Listed>> {
+    let mut lists = Vec::new();
+    loop {
+        let (segment_root, first) = segment.last().context("Empty member list history")?;
+        let (segment_root, earlier) = (segment_root.clone(), first.previous.clone());
+        lists.extend(segment.into_iter().map(|(id, record)| Listed {
+            id,
+            record,
+            root: segment_root.clone(),
+        }));
+        let Some(id) = earlier else {
+            lists.reverse();
+            return Ok(lists);
+        };
+        segment = history_from(root, id, None)?;
+    }
 }
 
 /// Verify every record from `id` back to the trusted root.
-fn history_from(root: &Path, mut id: String, trusted: &str) -> Result<Vec<(String, Record)>> {
+fn history_from(root: &Path, mut id: String, trusted: Option<&str>) -> Result<Vec<(String, Record)>> {
     let mut records = Vec::new();
     loop {
         let record = read_record(root, &id)?;
@@ -282,7 +314,7 @@ fn history_from(root: &Path, mut id: String, trusted: &str) -> Result<Vec<(Strin
         let is_root = matches!(record.action, Action::Genesis | Action::Fork);
         records.push((id.clone(), record));
         if is_root {
-            if id != trusted {
+            if let Some(trusted) = trusted.filter(|t| *t != id) {
                 bail!("The member list does not start at the trusted root {}", trusted);
             }
             return Ok(records);
@@ -302,10 +334,11 @@ fn store(root: &Path, record: &Record) -> Result<String> {
 
 /// Write the verified history to a file, oldest first, for another copy.
 pub fn export(root: &Path, output: &Path) -> Result<()> {
-    let records = history(root)?;
-    let texts: Vec<String> = records.iter().rev().map(|(_, r)| r.encode()).collect();
+    let lists = lineage(root)?;
+    let texts: Vec<String> = lists.iter().map(|l| l.record.encode()).collect();
     fs::write(output, serde_json::to_vec_pretty(&texts)?)?;
-    println!("Exported. Trusted root: {}", records[records.len() - 1].0);
+    let current = &lists.last().context("Empty member list history")?.root;
+    println!("Exported. Trusted root: {}", current);
     Ok(())
 }
 
@@ -327,7 +360,8 @@ pub fn import(root: &Path, file: &Path, trust: Option<String>) -> Result<()> {
             .clone()
             .context("First import: pass --trust <root ID>, confirmed with the Host")?,
     };
-    let records = history_from(root, head.clone(), &trusted)?;
+    let records = history_from(root, head.clone(), Some(&trusted))?;
+    with_earlier(root, records.clone())?; // the file must be complete
 
     // Under the same root, a list may only move forward.
     if let Some(current) = read_ref(root, HEAD_FILE)? {
@@ -454,7 +488,7 @@ pub fn sign(root: &Path, file: &Path) -> Result<()> {
         println!("  new host {}", record.host);
     }
     if let Some(reason) = &record.reason {
-        println!("  reason: {}", reason);
+        println!("  reason: {}", safe_line(reason));
     }
     let key = get_or_create_identity(root)?;
     let me = public_hex(&key);
@@ -490,7 +524,7 @@ pub fn show(root: &Path) -> Result<()> {
     println!("History (verified):");
     for (id, record) in &records {
         let reason = record.reason.as_deref().unwrap_or("");
-        println!("  {} {} {}", &id[..8], record.action.name(), reason);
+        println!("  {} {} {}", &id[..8], record.action.name(), safe_line(reason));
     }
     Ok(())
 }

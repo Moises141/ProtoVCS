@@ -1,3 +1,4 @@
+use crate::display::{safe, safe_line};
 use crate::objects::{parse_tree, read_object, Kind};
 use anyhow::Result;
 use std::io::Write;
@@ -8,10 +9,13 @@ pub(crate) fn cmd_cat(root: &Path, id: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if kind == Kind::Tree {
         for entry in parse_tree(&content)? {
-            writeln!(out, "{:>6} {}  {}", entry.mode, entry.id, entry.name)?;
+            writeln!(out, "{:>6} {}  {}", entry.mode, entry.id, safe_line(&entry.name))?;
         }
-    } else {
+    } else if kind == Kind::Blob {
+        // File contents are printed exactly as stored.
         out.write_all(&content)?;
+    } else {
+        out.write_all(safe(&String::from_utf8_lossy(&content)).as_bytes())?;
     }
     Ok(())
 }

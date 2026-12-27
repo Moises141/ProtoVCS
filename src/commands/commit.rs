@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use chrono::Local;
 use crate::config;
+use crate::display::{safe, safe_line};
 use crate::objects::Person;
 use crate::fsutil::write_file_atomic;
 use crate::network;
@@ -86,7 +87,7 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
 
     // Keep .protovcs/index intact so `proto status` reports a clean working tree.
     let short_hash = commit_hash.get(..8).unwrap_or(&commit_hash);
-    println!("[{}] {}", short_hash, message);
+    println!("[{}] {}", short_hash, safe(&message));
     Ok(())
 }
 
@@ -112,7 +113,7 @@ pub(crate) fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
     for (path, blob_hash) in &tree.entries {
         let _bytes = read_verified_blob(root, blob_hash)
             .with_context(|| format!("Failed to verify blob {} for path {}", blob_hash, path))?;
-        println!("  blob {} ({}) ok", blob_hash, path);
+        println!("  blob {} ({}) ok", blob_hash, safe_line(path));
     }
 
     println!("Commit {} is valid.", commit_hash);
