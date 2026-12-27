@@ -6,7 +6,7 @@ use crate::commands::restore::cmd_restore_in_repo;
 use crate::fsutil::TMP_COUNTER;
 use crate::fsutil::validate_rel_path;
 use crate::fsutil::write_file_atomic;
-use crate::network;
+use crate::identity;
 use crate::objects::Commit;
 use crate::objects::Index;
 use crate::objects::Tree;
@@ -47,7 +47,7 @@ fn commit_snapshot(root: &Path, files: &[(&str, &[u8])], message: &str) -> Strin
     let tree = Tree::from_index(index);
     let tree_hash = tree.store(root).unwrap();
     let (parent, branch) = resolve_head(root).unwrap();
-    let id = network::get_or_create_identity(root).unwrap();
+    let id = identity::get_or_create_identity(root).unwrap();
     let commit = Commit::for_test(
         tree_hash,
         parent.into_iter().collect(),
@@ -110,7 +110,7 @@ fn checkout_handles_file_dir_transition() {
     save_index(&root, &idx).unwrap();
     let tree_hash = Tree::from_index(idx).store(&root).unwrap();
     let (parent, _) = resolve_head(&root).unwrap();
-    let id = network::get_or_create_identity(&root).unwrap();
+    let id = identity::get_or_create_identity(&root).unwrap();
     let c2 = Commit::for_test(
         tree_hash,
         parent.into_iter().collect(),
@@ -190,24 +190,6 @@ fn add_skips_nested_metadata_and_untracks_old_entries() {
     assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["sub/ok.txt"]);
     assert!(root.join("sub/.protovcs/identity.key").exists());
     assert!(get_status(&root).unwrap().untracked.is_empty());
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn add_and_status_both_ignore_received() {
-    let root = make_repo("received");
-    fs::create_dir_all(root.join("received/peer")).unwrap();
-    fs::create_dir_all(root.join("src/received")).unwrap();
-    fs::write(root.join("received/peer/f"), b"pushed").unwrap();
-    fs::write(root.join("src/received/mine"), b"mine").unwrap();
-
-    cmd_add_in_repo(&root, vec![root.clone()]).unwrap();
-    cmd_add_in_repo(&root, vec![root.join("received")]).unwrap();
-
-    let entries = load_index(&root).unwrap().entries;
-    assert_eq!(entries.keys().collect::<Vec<_>>(), vec!["src/received/mine"]);
-    let st = get_status(&root).unwrap();
-    assert!(st.unstaged.is_empty() && st.untracked.is_empty());
     let _ = fs::remove_dir_all(&root);
 }
 

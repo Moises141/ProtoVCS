@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Limits recursion when reading trees.
-const MAX_TREE_DEPTH: usize = 256;
+pub const MAX_TREE_DEPTH: usize = 256;
 const MODE_FILE: &str = "100644";
 const MODE_EXEC: &str = "100755";
 const MODE_DIR: &str = "40000";
@@ -666,6 +666,13 @@ impl Commit {
         self.verify_signature()?;
         write_object(root, Kind::Commit, &self.encode())
     }
+}
+
+/// Parse commit content received from elsewhere and check its signature.
+pub fn parse_commit(content: &[u8]) -> Result<Commit> {
+    let commit = Commit::parse(content)?;
+    commit.verify_signature()?;
+    Ok(commit)
 }
 
 /// Load a commit, checking its ID and signature.

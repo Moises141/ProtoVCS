@@ -9,16 +9,19 @@ use crate::commands::checkout::cmd_checkout_in_repo;
 use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
 use crate::members;
-use crate::network::get_or_create_identity;
+use crate::server::Summary;
+use crate::status::is_protected_path;
+use crate::identity::get_or_create_identity;
 use crate::objects::{
-    normalize_hash, read_object, read_verified_commit, read_verified_tree, resolve_head,
-    validate_branch_name, write_object, Kind, Tree,
+    normalize_hash, object_id, object_path, parse_commit, parse_tree, read_object,
+    read_verified_commit, read_verified_tree, resolve_head, validate_branch_name, write_object,
+    Kind, Tree, MAX_TREE_DEPTH,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -131,7 +134,11 @@ fn list_ids(root: &Path) -> Result<Vec<String>> {
 fn load_votes(root: &Path, tip: &str) -> Result<BTreeMap<String, Vote>> {
     let mut votes = BTreeMap::new();
     for entry in fs::read_dir(vote_dir(root, tip)?)? {
-        let vote: Vote = serde_json::from_slice(&fs::read(entry?.path())?)?;
+        let entry = entry?;
+        if entry.file_name().len() != 64 {
+            continue;
+        }
+        let vote: Vote = serde_json::from_slice(&fs::read(entry.path())?)?;
         vote.verify()?;
         if vote.tip == tip {
             votes.insert(vote.voter.clone(), vote);
@@ -172,11 +179,15 @@ fn decision_head(root: &Path) -> Result<Option<String>> {
 /// Check every move of `main` against the member list of its time.
 /// Returns the decisions, newest first.
 fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
+    verify_chain(root, decision_head(root)?)
+}
+
+fn verify_chain(root: &Path, head: Option<String>) -> Result<Vec<(String, String)>> {
     // Includes lists from before any fork, so older approvals stay checkable.
     let lists = members::lineage(root)?;
 
     let mut chain = Vec::new();
-    let mut next = decision_head(root)?;
+    let mut next = head;
     while let Some(id) = next {
         let decision = read_decision(root, &id)?;
         next = decision.previous.clone();
@@ -185,7 +196,8 @@ fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
 
     let mut list_index = 0;
     let mut previous_tip: Option<String> = None;
-    for (id, decision) in chain.iter().rev() {
+    chain.reverse(); // oldest first
+    for (index, (id, decision)) in chain.iter().enumerate() {
         let position = lists
             .iter()
             .position(|list| list.id == decision.members)
@@ -194,6 +206,14 @@ fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
             bail!("Decision {} goes back to an older member list", id);
         }
         list_index = position;
+        // A replaced list cannot gain approvals after its successor took over.
+        if let Some(successor) = lists.get(position + 1) {
+            let boundary = successor.record.decisions.as_deref();
+            let last = chain.iter().position(|(d, _)| Some(d.as_str()) == boundary);
+            if last.is_none_or(|last| index > last) {
+                bail!("Decision {} was added with a replaced member list", id);
+            }
+        }
         let list = &lists[position];
         let gates = &list.record.gates;
 
@@ -217,15 +237,15 @@ fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
         }
         previous_tip = Some(decision.tip.clone());
     }
-    Ok(chain.into_iter().map(|(id, d)| (id, d.tip)).collect())
+    Ok(chain.into_iter().rev().map(|(id, d)| (id, d.tip)).collect())
 }
 
 #[derive(Serialize, Deserialize)]
-struct Bundle {
-    tip: String,
+pub struct Bundle {
+    pub tip: String,
     /// (type, content in hex) for every commit, tree and blob.
-    objects: Vec<(String, String)>,
-    votes: Vec<Vote>,
+    pub objects: Vec<(String, String)>,
+    pub votes: Vec<Vote>,
 }
 
 /// Every object needed to rebuild `tip` and its whole history.
@@ -242,7 +262,7 @@ fn closure(root: &Path, tip: &str) -> Result<BTreeMap<String, (Kind, Vec<u8>)>> 
         }
         let (kind, content) = read_object(root, &id)?;
         if kind == Kind::Tree {
-            for entry in crate::objects::parse_tree(&content)? {
+            for entry in parse_tree(&content)? {
                 trees.push_back(entry.id);
             }
         }
@@ -268,37 +288,132 @@ pub fn create(root: &Path, branch: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Write a branch, or an existing proposal and its votes, to a file.
-pub fn export(root: &Path, target: Option<String>, output: &Path) -> Result<()> {
-    let tip = match target {
-        Some(name) if validate_branch_name(&name).is_ok()
-            && root.join(".protovcs/refs/heads").join(&name).exists() =>
-        {
-            let text = fs::read_to_string(root.join(".protovcs/refs/heads").join(&name))?;
-            normalize_hash(text.trim())?
-        }
-        Some(prefix) => find_proposal(root, &prefix)?,
-        None => resolve_head(root)?.0.context("Nothing committed yet")?,
-    };
-    let votes = if vote_dir(root, &tip)?.exists() {
-        load_votes(root, &tip)?.into_values().collect()
+fn branch_tip(root: &Path, name: &str) -> Result<String> {
+    validate_branch_name(name)?;
+    let text = fs::read_to_string(root.join(".protovcs/refs/heads").join(name))
+        .with_context(|| format!("No branch '{}'", name))?;
+    normalize_hash(text.trim())
+}
+
+fn encode_objects(objects: BTreeMap<String, (Kind, Vec<u8>)>) -> Vec<(String, String)> {
+    objects
+        .into_values()
+        .map(|(kind, content)| (kind.name().to_string(), hex::encode(content)))
+        .collect()
+}
+
+/// A commit with its whole history and any votes.
+pub fn bundle(root: &Path, tip: &str) -> Result<Bundle> {
+    let votes = if vote_dir(root, tip)?.exists() {
+        load_votes(root, tip)?.into_values().collect()
     } else {
         Vec::new()
     };
-    let objects = closure(root, &tip)?
-        .into_values()
-        .map(|(kind, content)| (kind.name().to_string(), hex::encode(content)))
-        .collect();
-    let bundle = Bundle { tip: tip.clone(), objects, votes };
-    fs::write(output, serde_json::to_vec(&bundle)?)?;
+    Ok(Bundle {
+        tip: tip.to_string(),
+        objects: encode_objects(closure(root, tip)?),
+        votes,
+    })
+}
+
+/// Only what the community does not have yet, for pushing.
+pub fn unmerged_bundle(root: &Path, branch: Option<String>) -> Result<Bundle> {
+    let tip = match branch {
+        Some(name) => branch_tip(root, &name)?,
+        None => resolve_head(root)?.0.context("Nothing committed yet")?,
+    };
+    let mut objects = closure(root, &tip)?;
+    if let Some(main) = main_tip(root)? {
+        for id in closure(root, &main)?.keys() {
+            objects.remove(id);
+        }
+        if ancestors(root, &main)?.contains(&tip) {
+            bail!("The community already has this commit");
+        }
+    }
+    Ok(Bundle {
+        tip,
+        objects: encode_objects(objects),
+        votes: Vec::new(),
+    })
+}
+
+/// Write a branch, or an existing proposal and its votes, to a file.
+pub fn export(root: &Path, target: Option<String>, output: &Path) -> Result<()> {
+    let tip = match target {
+        Some(name) if branch_tip(root, &name).is_ok() => branch_tip(root, &name)?,
+        Some(prefix) => find_proposal(root, &prefix)?,
+        None => resolve_head(root)?.0.context("Nothing committed yet")?,
+    };
+    fs::write(output, serde_json::to_vec(&bundle(root, &tip)?)?)?;
     println!("Exported proposal {}", tip);
     Ok(())
 }
 
-/// Store a proposal from a file. This never changes any branch.
-pub fn import(root: &Path, file: &Path) -> Result<()> {
-    let bundle: Bundle = serde_json::from_slice(&fs::read(file)?)?;
+/// Checks objects from someone else, writing each only after everything it
+/// refers to is in place. Anything not reachable from the tip is discarded.
+struct Intake<'a> {
+    root: &'a Path,
+    incoming: HashMap<String, (Kind, Vec<u8>)>,
+}
+
+impl Intake<'_> {
+    fn stored(&self, id: &str) -> Result<bool> {
+        Ok(object_path(self.root, id)?.exists())
+    }
+
+    fn take(&mut self, id: &str, kind: Kind) -> Result<Vec<u8>> {
+        match self.incoming.remove(id) {
+            Some((found, content)) if found == kind => Ok(content),
+            _ => bail!("Missing or mistyped object {}", id),
+        }
+    }
+
+    fn tree(&mut self, id: &str, depth: usize) -> Result<()> {
+        if self.stored(id)? {
+            return Ok(());
+        }
+        if depth > MAX_TREE_DEPTH {
+            bail!("Tree is nested too deeply");
+        }
+        let content = self.take(id, Kind::Tree)?;
+        for entry in parse_tree(&content)? {
+            if is_protected_path(&entry.name) {
+                bail!("A commit cannot hold '{}'", entry.name);
+            }
+            if entry.mode == "40000" {
+                self.tree(&entry.id, depth + 1)?;
+            } else if !self.stored(&entry.id)? {
+                let blob = self.take(&entry.id, Kind::Blob)?;
+                write_object(self.root, Kind::Blob, &blob)?;
+            }
+        }
+        write_object(self.root, Kind::Tree, &content)?;
+        Ok(())
+    }
+
+    fn history(&mut self, tip: &str) -> Result<()> {
+        // Depth first without recursion, so parents are written before children.
+        let mut stack = vec![(tip.to_string(), None::<Vec<u8>>)];
+        while let Some((id, ready)) = stack.pop() {
+            if let Some(content) = ready {
+                write_object(self.root, Kind::Commit, &content)?;
+            } else if !self.stored(&id)? && self.incoming.contains_key(&id) {
+                let content = self.take(&id, Kind::Commit)?;
+                let commit = parse_commit(&content)?;
+                self.tree(&commit.tree, 0)?;
+                stack.push((id, Some(content)));
+                stack.extend(commit.parents.into_iter().map(|p| (p, None)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verify and store a bundle. No branch changes.
+pub fn admit(root: &Path, bundle: &Bundle) -> Result<String> {
     let tip = normalize_hash(&bundle.tip)?;
+    let mut incoming = HashMap::new();
     for (kind, content) in &bundle.objects {
         let kind = match kind.as_str() {
             "blob" => Kind::Blob,
@@ -306,19 +421,185 @@ pub fn import(root: &Path, file: &Path) -> Result<()> {
             "commit" => Kind::Commit,
             other => bail!("A proposal cannot carry a '{}' object", other),
         };
-        write_object(root, kind, &hex::decode(content)?)?;
+        let content = hex::decode(content)?;
+        incoming.insert(object_id(kind, &content), (kind, content));
     }
+    Intake { root, incoming }.history(&tip)?;
     // Fails if anything is missing, altered or unsigned.
     for id in ancestors(root, &tip)? {
-        let tree = read_verified_commit(root, &id)?.tree;
-        read_verified_tree(root, &tree)?;
+        read_verified_tree(root, &read_verified_commit(root, &id)?.tree)?;
     }
     closure(root, &tip)?;
     fs::create_dir_all(vote_dir(root, &tip)?)?;
     for vote in bundle.votes.iter().filter(|v| v.tip == tip) {
         save_vote(root, vote)?;
     }
+    Ok(tip)
+}
+
+pub fn import(root: &Path, file: &Path) -> Result<()> {
+    let tip = admit(root, &serde_json::from_slice(&fs::read(file)?)?)?;
     println!("Imported proposal {}", tip);
+    Ok(())
+}
+
+pub fn exists(root: &Path, tip: &str) -> bool {
+    vote_dir(root, tip).is_ok_and(|dir| dir.exists())
+}
+
+/// A full ID that the server may hand out: a proposal or approved history.
+pub fn resolve_shared(root: &Path, id: &str) -> Result<String> {
+    let id = normalize_hash(id)?;
+    let approved = match main_tip(root)? {
+        Some(main) => ancestors(root, &main)?.contains(&id),
+        None => false,
+    };
+    if !approved && !exists(root, &id) {
+        bail!("No such proposal");
+    }
+    Ok(id)
+}
+
+pub fn record_sender(root: &Path, tip: &str, key: &str) -> Result<()> {
+    write_file_atomic(&vote_dir(root, tip)?.join("sender"), key.as_bytes())
+}
+
+/// The sender of every pushed proposal that is not merged yet.
+pub fn open_senders(root: &Path) -> Result<Vec<String>> {
+    let merged = match main_tip(root)? {
+        Some(main) => ancestors(root, &main)?,
+        None => HashSet::new(),
+    };
+    Ok(list_ids(root)?
+        .iter()
+        .filter(|id| !merged.contains(*id))
+        .filter_map(|id| fs::read_to_string(root.join(PROPOSALS).join(id).join("sender")).ok())
+        .collect())
+}
+
+fn size_of(path: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in walkdir::WalkDir::new(path) {
+        let meta = entry?.metadata()?;
+        if meta.is_file() {
+            total += meta.len();
+        }
+    }
+    Ok(total)
+}
+
+pub fn storage_used(root: &Path) -> Result<u64> {
+    let proposals = root.join(PROPOSALS);
+    let extra = if proposals.exists() { size_of(&proposals)? } else { 0 };
+    Ok(size_of(&root.join(".protovcs/objects"))? + extra)
+}
+
+/// Forget a proposal, freeing its place in the queue.
+pub fn drop_proposal(root: &Path, prefix: &str) -> Result<()> {
+    let tip = find_proposal(root, prefix)?;
+    fs::remove_dir_all(vote_dir(root, &tip)?)?;
+    println!("Dropped {}", tip);
+    Ok(())
+}
+
+pub fn summaries(root: &Path) -> Result<Vec<Summary>> {
+    list_ids(root)?
+        .into_iter()
+        .map(|tip| {
+            let commit = read_verified_commit(root, &tip)?;
+            let (approve, reject, needed) = tally(root, &tip)?;
+            let title = commit.message.lines().next().unwrap_or("").to_string();
+            Ok(Summary { tip, title, approve, reject, needed })
+        })
+        .collect()
+}
+
+pub fn make_vote(root: &Path, prefix: &str, approve: bool, comment: String) -> Result<Vote> {
+    let tip = find_proposal(root, prefix)?;
+    let community = members::history(root)?.pop().context("No member list")?.0;
+    let key = get_or_create_identity(root)?;
+    let vote = Vote::new(&tip, &community, approve, comment, &key)?;
+    save_vote(root, &vote)?;
+    Ok(vote)
+}
+
+/// Accept a vote sent to the server. Returns whether it is binding.
+pub fn receive_vote(root: &Path, vote: &Vote, community: &str, limit: usize) -> Result<bool> {
+    vote.verify()?;
+    if vote.root != community {
+        bail!("This vote is for a different community");
+    }
+    if vote.comment.len() > 2000 {
+        bail!("Comments are limited to 2000 bytes");
+    }
+    if !exists(root, &vote.tip) {
+        bail!("No such proposal");
+    }
+    let binding = members::history(root)?.remove(0).1.gates.contains(&vote.voter);
+    let votes = load_votes(root, &vote.tip)?;
+    if !binding && !votes.contains_key(&vote.voter) && votes.len() >= limit {
+        bail!("This proposal has too many comments");
+    }
+    save_vote(root, vote)?;
+    Ok(binding)
+}
+
+/// Approval records as text, oldest first.
+pub fn decision_texts(root: &Path) -> Result<Vec<String>> {
+    verified_decisions(root)?
+        .iter()
+        .rev()
+        .map(|(id, _)| Ok(String::from_utf8(read_object(root, id)?.1)?))
+        .collect()
+}
+
+/// The commit that the newest of these records approves. Not yet verified.
+pub fn latest_tip(texts: &[String]) -> Result<Option<String>> {
+    texts
+        .last()
+        .map(|text| normalize_hash(&serde_json::from_str::<Decision>(text)?.tip))
+        .transpose()
+}
+
+/// Verify approval records from a server, then follow them with `main`.
+pub fn adopt_decisions(root: &Path, texts: &[String]) -> Result<()> {
+    let mut head = None;
+    for text in texts {
+        head = Some(write_object(root, Kind::Decision, text.as_bytes())?);
+    }
+    let chain = verify_chain(root, head.clone())?;
+    if let Some(current) = decision_head(root)? {
+        if !chain.iter().any(|(id, _)| *id == current) {
+            bail!("The server's approvals are older than, or differ from, yours");
+        }
+    }
+    let (Some(head), Some((_, approved))) = (head, chain.first()) else {
+        println!("Nothing has been approved yet.");
+        return Ok(());
+    };
+    write_file_atomic(&root.join(DECISIONS), head.as_bytes())?;
+
+    let main_ref = root.join(".protovcs/refs/heads/main");
+    if main_ref.exists() {
+        let local = branch_tip(root, "main")?;
+        if local == *approved {
+            println!("main is up to date.");
+            return Ok(());
+        }
+        if !ancestors(root, approved)?.contains(&local) {
+            println!("main has your own commits, so it was left alone. See `proposal restore-main`.");
+            return Ok(());
+        }
+    }
+    let on_main = resolve_head(root)?.1.as_deref() == Some("main");
+    if on_main {
+        cmd_checkout_in_repo(root, approved)?;
+    }
+    write_file_atomic(&main_ref, approved.as_bytes())?;
+    if on_main {
+        write_file_atomic(&root.join(".protovcs/HEAD"), b"ref: refs/heads/main\n")?;
+    }
+    println!("main is now {}", approved);
     Ok(())
 }
 
@@ -420,12 +701,8 @@ pub fn show(root: &Path, prefix: &str) -> Result<()> {
 }
 
 pub fn vote(root: &Path, prefix: &str, approve: bool, comment: String) -> Result<()> {
-    let tip = find_proposal(root, prefix)?;
-    let lists = members::history(root)?;
-    let key = get_or_create_identity(root)?;
-    let vote = Vote::new(&tip, &lists[lists.len() - 1].0, approve, comment, &key)?;
-    save_vote(root, &vote)?;
-    let binding = lists[0].1.gates.contains(&vote.voter);
+    let vote = make_vote(root, prefix, approve, comment)?;
+    let binding = members::history(root)?.remove(0).1.gates.contains(&vote.voter);
     println!(
         "Vote recorded ({}).",
         if binding { "binding" } else { "community, not counted" }

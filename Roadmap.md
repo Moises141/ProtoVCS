@@ -15,12 +15,11 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 - Local workflow: `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, `checkout`
 - SHA-256 object storage, Ed25519 identities and signed commits
-- Signed, replay-protected requests for join, vote, permissions, push and shutdown
+- Community server: clone, pull, push, vote and merge
 - Path traversal and symlink guards, atomic writes, CI on Ubuntu and Windows
-- Metadata and `received/` excluded from tracking
+- Metadata excluded from tracking
 - Lowercase-only public keys, closing the duplicate-identity vote bypass
 - Deleted files can be committed
-- File push keeps non-ASCII names and rejects unsafe ones
 - Faster, deterministic `status`
 
 ## Now
@@ -46,7 +45,7 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved commit is rejected.
 
-- [ ] Sync commits and branches between nodes (replaces single-file push)
+- [x] Sync commits and branches between nodes (replaces single-file push)
 - [x] Proposals that anyone can submit
 - [x] Gate approval required to move `main`
 - [ ] `diff`, so Gates can review
@@ -62,8 +61,8 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 
 - [ ] Block likely secrets at `add`
 - [ ] Rate limits and storage quotas on public endpoints
-- [ ] TLS, and binding signatures to the server's identity
-- [ ] Release the registry lock before writing to disk
+- [ ] TLS
+- [ ] Download only new history on `pull` and `fetch`
 - [ ] Stricter branch name validation
 - [ ] Clippy in CI
 

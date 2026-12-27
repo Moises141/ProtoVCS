@@ -6,7 +6,7 @@ use crate::objects::{resolve_id, Kind};
 use crate::display::{safe, safe_line};
 use crate::objects::Person;
 use crate::fsutil::write_file_atomic;
-use crate::network;
+use crate::identity;
 use crate::objects::Commit;
 use crate::objects::Index;
 use crate::objects::Tree;
@@ -47,7 +47,7 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
     println!("Created tree {}", tree_hash);
 
     // Get identity and sign the commit payload
-    let id = network::get_or_create_identity(&root)?;
+    let id = identity::get_or_create_identity(&root)?;
     let now = Local::now();
     let me = Person {
         name,

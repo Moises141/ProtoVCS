@@ -13,7 +13,7 @@
 
 use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
-use crate::network::get_or_create_identity;
+use crate::identity::get_or_create_identity;
 use crate::objects::{normalize_hash, read_object, write_object, Kind};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -63,6 +63,9 @@ pub struct Record {
     pub host: String,
     pub gates: BTreeSet<String>,
     pub reason: Option<String>,
+    /// The last approval of `main` made under the previous list. Approvals
+    /// after it must use this list or a newer one.
+    pub decisions: Option<String>,
     pub signatures: BTreeMap<String, String>,
 }
 
@@ -96,6 +99,10 @@ impl Record {
         if let Some(reason) = &self.reason {
             text.push_str(&format!("reason {}\n", reason));
         }
+        if self.action != Action::Genesis {
+            let boundary = self.decisions.as_deref().unwrap_or("none");
+            text.push_str(&format!("decisions {}\n", boundary));
+        }
         text
     }
 
@@ -112,6 +119,7 @@ impl Record {
         let mut previous = None;
         let (mut action, mut time, mut host, mut reason) = (None, None, None, None);
         let mut gates = BTreeSet::new();
+        let mut decisions = None;
         let mut signatures = BTreeMap::new();
         for line in text.lines() {
             let (field, value) = line.split_once(' ').context("Malformed member list")?;
@@ -125,6 +133,8 @@ impl Record {
                     gates.insert(value.to_string());
                 }
                 "reason" => reason = Some(value.to_string()),
+                "decisions" if value == "none" => decisions = None,
+                "decisions" => decisions = Some(normalize_hash(value)?),
                 "signature" => {
                     let (key, sig) = value.split_once(' ').context("Malformed signature")?;
                     signatures.insert(key.to_string(), sig.to_string());
@@ -139,6 +149,7 @@ impl Record {
             host: host.context("Member list has no host")?,
             gates,
             reason,
+            decisions,
             signatures,
         };
         if record.encode() != text {
@@ -332,26 +343,28 @@ fn store(root: &Path, record: &Record) -> Result<String> {
     Ok(id)
 }
 
-/// Write the verified history to a file, oldest first, for another copy.
+/// The verified history as text, oldest first.
+pub fn export_texts(root: &Path) -> Result<Vec<String>> {
+    Ok(lineage(root)?.iter().map(|l| l.record.encode()).collect())
+}
+
+/// Write the history to a file for another copy.
 pub fn export(root: &Path, output: &Path) -> Result<()> {
-    let lists = lineage(root)?;
-    let texts: Vec<String> = lists.iter().map(|l| l.record.encode()).collect();
-    fs::write(output, serde_json::to_vec_pretty(&texts)?)?;
-    let current = &lists.last().context("Empty member list history")?.root;
+    fs::write(output, serde_json::to_vec_pretty(&export_texts(root)?)?)?;
+    let current = history(root)?.pop().context("Empty member list history")?.0;
     println!("Exported. Trusted root: {}", current);
     Ok(())
 }
 
-/// Take in an exported history. The first time, `trust` must be the root ID,
-/// obtained from someone you trust rather than from the file itself.
-pub fn import(root: &Path, file: &Path, trust: Option<String>) -> Result<()> {
-    let texts: Vec<String> = serde_json::from_slice(&fs::read(file)?)?;
+/// Take in a history. The first time, `trust` must be the root ID, obtained
+/// from someone you trust rather than from the history itself.
+pub fn import_texts(root: &Path, texts: &[String], trust: Option<String>) -> Result<()> {
     let mut head = None;
-    for text in &texts {
+    for text in texts {
         Record::parse(text)?;
         head = Some(write_object(root, Kind::Members, text.as_bytes())?);
     }
-    let head = head.context("The file holds no member list")?;
+    let head = head.context("There is no member list")?;
 
     let pinned = read_ref(root, ROOT_FILE)?;
     let trusted = match &trust {
@@ -361,18 +374,27 @@ pub fn import(root: &Path, file: &Path, trust: Option<String>) -> Result<()> {
             .context("First import: pass --trust <root ID>, confirmed with the Host")?,
     };
     let records = history_from(root, head.clone(), Some(&trusted))?;
-    with_earlier(root, records.clone())?; // the file must be complete
+    with_earlier(root, records.clone())?; // the history must be complete
 
     // Under the same root, a list may only move forward.
     if let Some(current) = read_ref(root, HEAD_FILE)? {
         if pinned.as_ref() == Some(&trusted) && !records.iter().any(|(id, _)| *id == current) {
-            bail!("The file is older than, or diverges from, your member list");
+            bail!("This is older than, or diverges from, your member list");
         }
     }
     write_file_atomic(&root.join(ROOT_FILE), trusted.as_bytes())?;
-    write_file_atomic(&root.join(HEAD_FILE), head.as_bytes())?;
+    write_file_atomic(&root.join(HEAD_FILE), head.as_bytes())
+}
+
+pub fn import(root: &Path, file: &Path, trust: Option<String>) -> Result<()> {
+    let texts: Vec<String> = serde_json::from_slice(&fs::read(file)?)?;
+    import_texts(root, &texts, trust)?;
     println!("Member list imported and verified.");
     Ok(())
+}
+
+fn decision_head(root: &Path) -> Result<Option<String>> {
+    read_ref(root, ".protovcs/refs/decisions")
 }
 
 fn new_record(previous: Option<String>, action: Action, host: String) -> Record {
@@ -383,6 +405,7 @@ fn new_record(previous: Option<String>, action: Action, host: String) -> Record 
         gates: BTreeSet::from([host.clone()]),
         host,
         reason: None,
+        decisions: None,
         signatures: BTreeMap::new(),
     }
 }
@@ -408,6 +431,7 @@ pub fn fork(root: &Path, reason: String) -> Result<()> {
     let key = get_or_create_identity(root)?;
     let mut record = new_record(Some(previous), Action::Fork, public_hex(&key));
     record.reason = Some(reason);
+    record.decisions = decision_head(root)?;
     record.sign(&key);
     record.check(None)?;
     let id = store(root, &record)?;
@@ -437,6 +461,7 @@ pub fn propose(root: &Path, proposal: Proposal, output: PathBuf) -> Result<()> {
     let mut record = new_record(Some(id), action, current.host.clone());
     record.gates = current.gates.clone();
     record.reason = proposal.reset_reason;
+    record.decisions = decision_head(root)?;
     if let Some(host) = proposal.host {
         verifying_key(&host)?;
         record.gates.remove(&current.host);
@@ -504,6 +529,9 @@ pub fn sign(root: &Path, file: &Path) -> Result<()> {
 pub fn apply(root: &Path, file: &Path) -> Result<()> {
     let (record, current) = load_draft(root, file)?;
     record.check(Some(&current))?;
+    if record.decisions != decision_head(root)? {
+        anyhow::bail!("main has moved since this proposal. Pull and propose it again.");
+    }
     let id = store(root, &record)?;
     println!("Member list updated: {}", id);
     Ok(())

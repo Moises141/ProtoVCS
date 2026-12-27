@@ -15,7 +15,7 @@ use crate::repo::load_tree;
 use crate::repo::read_verified_blob;
 use crate::repo::save_index;
 use crate::status::get_status;
-use crate::status::is_excluded_path;
+use crate::status::is_protected_path;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -78,7 +78,7 @@ pub(crate) fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
     // 4. Validate every filesystem path (no traversal, no symlinks) and pre-read + verify all target blobs.
     let mut old_paths = Vec::new();
     for old_rel in old_tree.entries.keys() {
-        if !target_tree.entries.contains_key(old_rel) && !is_excluded_path(old_rel) {
+        if !target_tree.entries.contains_key(old_rel) && !is_protected_path(old_rel) {
             let full = safe_repo_path(&canonical_root, old_rel)?;
             old_paths.push(full);
         }
@@ -86,7 +86,7 @@ pub(crate) fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
 
     let mut prepared_writes: Vec<(PathBuf, Vec<u8>, bool)> = Vec::new();
     for (rel_path, hash) in &target_tree.entries {
-        if is_excluded_path(rel_path) {
+        if is_protected_path(rel_path) {
             anyhow::bail!(
                 "Checkout aborted: target commit contains excluded path '{}'",
                 rel_path

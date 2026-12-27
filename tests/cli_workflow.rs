@@ -660,3 +660,32 @@ fn unrelated_history_is_explained() {
     let err = repo.run_err(&["proposal", "merge", &tip]);
     assert!(err.contains("shares no history"), "{err}");
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if !target.exists() {
+            fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn a_replaced_member_list_cannot_add_approvals() {
+    let repo = community("replaced-list");
+    // Someone keeps a copy from before the fork and approves more work in it.
+    let stale = TempRepo::new("replaced-list-stale");
+    copy_dir(repo.path(), stale.path());
+    repo.run_ok(&["members", "fork", "--reason", "key stolen"]);
+    commit_file(&stale, "a.txt", "thief");
+    approve_and_merge(&stale, "main");
+
+    copy_dir(&stale.path().join(".protovcs/objects"), &repo.path().join(".protovcs/objects"));
+    repo.write(".protovcs/refs/decisions", &stale.read(".protovcs/refs/decisions"));
+    let err = repo.run_err(&["proposal", "verify"]);
+    assert!(err.contains("replaced member list"), "{err}");
+}

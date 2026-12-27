@@ -7,7 +7,7 @@ use crate::repo::load_index;
 use crate::repo::normalize_rel_path;
 use crate::repo::read_verified_blob;
 use crate::repo::save_index;
-use crate::status::is_excluded_path;
+use crate::status::is_protected_path;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -46,7 +46,7 @@ pub(crate) fn cmd_restore_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()
 
     for path in paths {
         let rel = normalize_rel_path(root, &path)?;
-        if is_excluded_path(&rel) {
+        if is_protected_path(&rel) {
             anyhow::bail!("Refusing to overwrite excluded path: {}", rel);
         }
         let target_path = safe_repo_path(root, &rel)?;

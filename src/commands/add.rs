@@ -9,7 +9,7 @@ use crate::repo::load_index;
 use crate::repo::normalize_rel_path;
 use crate::repo::save_index;
 use crate::repo::store_blob;
-use crate::status::is_excluded_path;
+use crate::status::is_protected_path;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -29,7 +29,7 @@ pub(crate) fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &
         .to_string_lossy()
         .replace('\\', "/");
     validate_rel_path(&rel_path)?;
-    if is_excluded_path(&rel_path) {
+    if is_protected_path(&rel_path) {
         anyhow::bail!("Refusing to stage excluded path: {:?}", rel_path);
     }
     let hash = store_blob(root, file)?;
@@ -88,7 +88,7 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
         let excluded = canonical
             .strip_prefix(&canonical_root)
-            .is_ok_and(|rel| is_excluded_path(&rel.to_string_lossy()));
+            .is_ok_and(|rel| is_protected_path(&rel.to_string_lossy()));
         if excluded {
             continue;
         }
@@ -112,7 +112,7 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
                 .filter_entry(|e| {
                     e.path()
                         .strip_prefix(&canonical_root)
-                        .map_or(true, |rel| !is_excluded_path(&rel.to_string_lossy()))
+                        .map_or(true, |rel| !is_protected_path(&rel.to_string_lossy()))
                 })
             {
                 let entry = entry_res.with_context(|| {
@@ -146,7 +146,7 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
     }
 
     // Untrack excluded paths staged by earlier versions. The files stay on disk.
-    index.entries.retain(|k, _| !is_excluded_path(k));
+    index.entries.retain(|k, _| !is_protected_path(k));
     let entries = &index.entries;
     index.executable.retain(|p| entries.contains_key(p));
 
