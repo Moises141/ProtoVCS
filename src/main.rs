@@ -4,6 +4,7 @@ mod diff;
 mod display;
 mod fsutil;
 mod identity;
+mod linemerge;
 mod log;
 mod members;
 mod merge;
@@ -102,6 +103,9 @@ enum Commands {
         /// Merge the community's approved main instead
         #[arg(long)]
         approved: bool,
+        /// Give up on a merge that has conflicts
+        #[arg(long, conflicts_with_all = ["target", "approved"])]
+        abort: bool,
     },
     /// Switch to an existing branch or commit (detached HEAD)
     Checkout {
@@ -386,7 +390,10 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_restore_in_repo(&root, paths)
         }
-        Commands::Merge { target, approved } => merge::run(&find_repo_root()?, target, approved),
+        Commands::Merge { abort: true, .. } => merge::abort(&find_repo_root()?),
+        Commands::Merge {
+            target, approved, ..
+        } => merge::run(&find_repo_root()?, target, approved),
         Commands::Branch { name } => {
             let root = find_repo_root()?;
             cmd_branch_in_repo(&root, name, format)

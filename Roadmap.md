@@ -49,7 +49,7 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 - [x] Proposals that anyone can submit
 - [x] Gate approval required to move `main`
 - [ ] `diff`, so Gates can review
-- [ ] Merge commits and `merge` (whole files done; lines and conflict resolution to do)
+- [ ] Merge commits and `merge` (line merging and conflict markers prototyped)
 - [x] `log` shows both sides of a merge
 
 ## Milestone 4: move over from Git

@@ -781,9 +781,26 @@ fn separate_changes_merge_into_a_commit_with_two_parents() {
 fn a_conflict_or_unsaved_work_leaves_everything_alone() {
     let repo = diverged("merge-conflict", "a.txt", "a.txt");
     let before = branch_tip(&repo, "main");
-    assert!(repo.run_err(&["merge", "work"]).contains("a.txt"));
-    assert_eq!(branch_tip(&repo, "main"), before);
+    assert!(repo.run_ok(&["merge", "work"]).contains("a.txt"));
+    assert_eq!(branch_tip(&repo, "main"), before, "a conflict must not commit");
+    let marked = String::from_utf8_lossy(&repo.read("a.txt")).into_owned();
+    assert!(marked.contains("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> work"));
+    repo.run_err(&["checkout", "work"]);
+    repo.run_err(&["commit", "-m", "too soon"]);
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_err(&["commit", "-m", "markers left"]);
+    repo.run_ok(&["merge", "--abort"]);
     assert_eq!(repo.read("a.txt"), b"ours");
+    assert!(repo.run_ok(&["status"]).contains("clean"));
+
+    repo.run_ok(&["merge", "work"]);
+    repo.write("a.txt", b"both");
+    repo.run_err(&["commit", "-m", "not added"]);
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "resolved"]);
+    let commit = repo.run_ok(&["cat", &branch_tip(&repo, "main")]);
+    assert_eq!(commit.lines().filter(|l| l.starts_with("parent ")).count(), 2);
+    repo.run_ok(&["checkout", "work"]);
 
     let repo = diverged("merge-dirty", "mine.txt", "their.txt");
     let before = branch_tip(&repo, "main");

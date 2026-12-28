@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use chrono::Local;
 use crate::config;
+use crate::merge;
 use crate::output::{self, Format};
 use crate::objects::{resolve_id, Kind};
 use crate::display::{safe, safe_line};
@@ -40,7 +41,18 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
     // Build and compare tree against HEAD before committing
     let tree = Tree::from_index(index);
     let head_tree = load_head_tree(&root)?;
-    if tree.entries == head_tree.entries && tree.executable == head_tree.executable {
+    let merging = merge::state(&root)?;
+    if let Some(merging) = &merging {
+        let left = merging.unresolved(&root)?;
+        if !left.is_empty() {
+            let list: Vec<String> = left.iter().map(|p| safe_line(p)).collect();
+            anyhow::bail!("Fix and `add` these before committing: {}", list.join(", "));
+        }
+    }
+    if merging.is_none()
+        && tree.entries == head_tree.entries
+        && tree.executable == head_tree.executable
+    {
         anyhow::bail!("No changes to commit");
     }
 
@@ -60,7 +72,8 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
 
     // Resolve current HEAD (parent commit + active branch, if any)
     let (parent_opt, branch_opt) = resolve_head(&root)?;
-    let parents: Vec<String> = parent_opt.into_iter().collect();
+    let mut parents: Vec<String> = parent_opt.into_iter().collect();
+    parents.extend(merging.map(|m| m.theirs));
 
     // Create and store commit
     let commit = Commit::create_signed(tree_hash, parents, me.clone(), me, &id, message.clone())?;
@@ -86,6 +99,8 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
             write_file_atomic(&head_path, b"ref: refs/heads/main\n")?;
         }
     }
+
+    merge::clear_state(&root)?;
 
     // Keep .protovcs/index intact so `proto status` reports a clean working tree.
     let short_hash = commit_hash.get(..8).unwrap_or(&commit_hash);

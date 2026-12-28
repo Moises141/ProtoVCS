@@ -173,7 +173,9 @@ proto pull && proto merge --approved   # catch up with the community's main
 
 `log` lists both sides of a merge; `log --first-parent` follows only your own line.
 
-Changes to different files merge automatically. If both sides changed the same file, nothing is merged and the files are listed. Merging lines within a file and resolving conflicts are not available yet.
+Separate changes merge automatically, including different lines of one file. Overlapping edits get Git-style `<<<<<<<` markers: fix them, `add` the files and `commit`, or run `merge --abort`, which discards your edits to the files the merge wrote.
+
+Binary files changed on both sides, a change against a deletion, and a file against a folder stop the merge before anything changes.
 
 ## Community Server
 

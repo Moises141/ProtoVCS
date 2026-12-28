@@ -26,6 +26,9 @@ pub(crate) fn paths_conflict_file_dir(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn cmd_checkout_in_repo(root: &Path, target: &str) -> Result<()> {
+    if crate::merge::state(root)?.is_some() {
+        anyhow::bail!("A merge is unfinished. Commit it, or run `merge --abort`.");
+    }
     let canonical_root = clean_path(fs::canonicalize(root)?);
     let st = get_status(&canonical_root)?;
     if !st.staged.is_empty() || !st.unstaged.is_empty() {
