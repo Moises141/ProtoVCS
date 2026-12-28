@@ -14,11 +14,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
       - run: cargo test
-      - run: cargo build --release
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release
+      - name: Build static binary (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --release --target x86_64-unknown-linux-musl
+          bash scripts/https-check.sh target/x86_64-unknown-linux-musl/release/proto
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: tar -czf proto-linux-x86_64.tar.gz -C target/release proto
+        run: tar -czf proto-linux-x86_64.tar.gz -C target/x86_64-unknown-linux-musl/release proto
       - name: Package (Windows)
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target/release/proto.exe -DestinationPath proto-windows-x86_64.zip

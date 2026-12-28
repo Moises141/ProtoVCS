@@ -7,6 +7,7 @@ mod identity;
 mod log;
 mod members;
 mod objects;
+mod output;
 mod proposals;
 mod remote;
 mod server;
@@ -17,6 +18,7 @@ use clap::{Parser, Subcommand};
 use anyhow::Context;
 use anyhow::Result;
 use crate::display::safe_line;
+use crate::output::Format;
 use crate::commands::cat::cmd_cat;
 use crate::repo::check_format;
 use crate::repo::FORMAT;
@@ -36,6 +38,12 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "proto", version, about = "ProtoVCS - The Decentralized VCS")]
 struct Cli {
+    /// Print JSON, for scripts and AI agents
+    #[arg(long, global = true, conflicts_with = "markdown")]
+    json: bool,
+    /// Print Markdown, for AI agents and reports
+    #[arg(long, global = true)]
+    markdown: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -73,11 +81,7 @@ enum Commands {
         #[arg(long)]
         staged: bool,
     },
-    Status {
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
     /// Unstage file(s) from the index (restore index entry to HEAD)
     Reset {
         paths: Vec<PathBuf>,
@@ -89,9 +93,6 @@ enum Commands {
     /// List branches or create a new branch at HEAD
     Branch {
         name: Option<String>,
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Switch to an existing branch or commit (detached HEAD)
     Checkout {
@@ -101,9 +102,6 @@ enum Commands {
         /// Show a one-line summary per commit
         #[arg(short = '1', long = "oneline")]
         oneline: bool,
-        /// Machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Verify a commit's signature, tree hash, and referenced blobs
     Verify {
@@ -187,18 +185,18 @@ enum ProposalCommand {
     RestoreMain,
 }
 
-async fn cmd_proposal(command: ProposalCommand) -> Result<()> {
+async fn cmd_proposal(command: ProposalCommand, format: Format) -> Result<()> {
     let root = find_repo_root()?;
     match command {
         ProposalCommand::Create { branch } => proposals::create(&root, branch),
         ProposalCommand::Export { target, output } => proposals::export(&root, target, &output),
         ProposalCommand::Import { file } => proposals::import(&root, &file),
-        ProposalCommand::List { remote: false } => proposals::list(&root),
-        ProposalCommand::List { remote: true } => remote::list(&root).await,
+        ProposalCommand::List { remote: false } => proposals::list(&root, format),
+        ProposalCommand::List { remote: true } => remote::list(&root, format).await,
         ProposalCommand::Fetch { id } => remote::fetch(&root, &id).await,
         ProposalCommand::Drop { id } => proposals::drop_proposal(&root, &id),
-        ProposalCommand::Show { id } => proposals::show(&root, &id),
-        ProposalCommand::Diff { id } => proposals::diff(&root, &id),
+        ProposalCommand::Show { id } => proposals::show(&root, &id, format),
+        ProposalCommand::Diff { id } => proposals::diff(&root, &id, format),
         ProposalCommand::Vote { id, reject, comment, remote: false } => {
             proposals::vote(&root, &id, !reject, comment)
         }
@@ -207,7 +205,7 @@ async fn cmd_proposal(command: ProposalCommand) -> Result<()> {
         }
         ProposalCommand::Merge { id, remote: false } => proposals::merge(&root, &id),
         ProposalCommand::Merge { id, remote: true } => remote::merge(&root, &id).await,
-        ProposalCommand::Verify => proposals::verify_main(&root),
+        ProposalCommand::Verify => proposals::verify_main(&root, format),
         ProposalCommand::RestoreMain => proposals::restore_main(&root),
     }
 }
@@ -256,11 +254,11 @@ enum MembersCommand {
     },
 }
 
-fn cmd_members(command: MembersCommand) -> Result<()> {
+fn cmd_members(command: MembersCommand, format: Format) -> Result<()> {
     let root = find_repo_root()?;
     match command {
         MembersCommand::Init => members::init(&root),
-        MembersCommand::Show => members::show(&root),
+        MembersCommand::Show => members::show(&root, format),
         MembersCommand::Export { output } => members::export(&root, &output),
         MembersCommand::Import { file, trust } => members::import(&root, &file, trust),
         MembersCommand::Propose {
@@ -284,10 +282,67 @@ fn cmd_members(command: MembersCommand) -> Result<()> {
     }
 }
 
+/// The commands that only inspect the repository.
+fn supports_format(command: &Commands) -> bool {
+    match command {
+        Commands::Status
+        | Commands::Log { .. }
+        | Commands::Diff { .. }
+        | Commands::Verify { .. } => true,
+        Commands::Branch { name } => name.is_none(),
+        Commands::Members { command } => matches!(command, MembersCommand::Show),
+        Commands::Proposal { command } => matches!(
+            command,
+            ProposalCommand::List { .. }
+                | ProposalCommand::Show { .. }
+                | ProposalCommand::Diff { .. }
+                | ProposalCommand::Verify
+        ),
+        _ => false,
+    }
+}
+
+fn print_status_markdown(branch: Option<&str>, status: &serde_json::Value) {
+    println!("## Status\n");
+    match branch {
+        Some(branch) => println!("Branch: {}", output::code(branch)),
+        None => println!("HEAD is detached."),
+    }
+    for (key, heading) in [
+        ("staged", "Staged"),
+        ("unstaged", "Not staged"),
+        ("untracked", "Untracked"),
+    ] {
+        println!("\n### {heading}\n");
+        let items = status[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        if items.is_empty() {
+            println!("None.");
+        }
+        for item in items {
+            match item.as_str() {
+                Some(path) => println!("- {}", output::code(path)),
+                None => println!(
+                    "- {} {}",
+                    item["change"].as_str().unwrap_or(""),
+                    output::code(item["path"].as_str().unwrap_or(""))
+                ),
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    let format = match (cli.json, cli.markdown) {
+        (true, _) => Format::Json,
+        (_, true) => Format::Markdown,
+        _ => Format::Text,
+    };
+    if format != Format::Text && !supports_format(&cli.command) {
+        anyhow::bail!("This command does not support --json or --markdown");
+    }
     match cli.command {
         Commands::Init => {
             let root = std::env::current_dir()?;
@@ -306,8 +361,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Add { paths } => cmd_add(paths),
-        Commands::Members { command } => cmd_members(command),
-        Commands::Proposal { command } => cmd_proposal(command).await,
+        Commands::Members { command } => cmd_members(command, format),
+        Commands::Proposal { command } => cmd_proposal(command, format).await,
         Commands::Config { key, value } => config::command(&find_repo_root()?, &key, value),
         Commands::Cat { id } => cmd_cat(&find_repo_root()?, &id),
         Commands::Commit { message } => cmd_commit(message),
@@ -319,34 +374,36 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_restore_in_repo(&root, paths)
         }
-        Commands::Branch { name, json } => {
+        Commands::Branch { name } => {
             let root = find_repo_root()?;
-            cmd_branch_in_repo(&root, name, json)
+            cmd_branch_in_repo(&root, name, format)
         }
         Commands::Checkout { target } => {
             let root = find_repo_root()?;
             cmd_checkout_in_repo(&root, &target)
         }
-        Commands::Log { oneline, json } => {
+        Commands::Log { oneline } => {
             let root = find_repo_root()?;
             let entries = log::get_log(&root)?;
-            if json {
-                log::print_log_json(&entries)?;
-            } else {
-                log::print_log(&entries, oneline);
+            match format {
+                Format::Json => log::print_log_json(&entries)?,
+                Format::Markdown => log::print_log_markdown(&entries),
+                Format::Text => log::print_log(&entries, oneline),
             }
             Ok(())
         }
         Commands::Verify { commit } => {
             let root = find_repo_root()?;
-            cmd_verify(&root, &commit)
+            cmd_verify(&root, &commit, format)
         }
-        Commands::Diff { staged } => diff::working(&find_repo_root()?, staged),
-        Commands::Status { json } => {
+        Commands::Diff { staged } => {
+            diff::print(&diff::working(&find_repo_root()?, staged)?, format)
+        }
+        Commands::Status => {
             let root = find_repo_root()
                 .context("Must be inside a ProtoVCS repository to run status")?;
 
-            if json {
+            if format != Format::Text {
                 let status = get_status(&root)?;
                 let (_head_hash, branch_opt) = resolve_head(&root)?;
                 let detached = branch_opt.is_none();
@@ -371,7 +428,11 @@ async fn main() -> Result<()> {
                     "unstaged": unstaged,
                     "untracked": untracked
                 });
-                println!("{}", serde_json::to_string(&payload)?);
+                if format == Format::Json {
+                    output::json(&payload)?;
+                } else {
+                    print_status_markdown(branch_opt.as_deref(), &payload);
+                }
                 return Ok(());
             }
 

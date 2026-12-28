@@ -1,4 +1,5 @@
 use anyhow::Result;
+use crate::output::{self, Format};
 use crate::fsutil::write_file_atomic;
 use crate::objects::object_path;
 use crate::objects::resolve_head;
@@ -6,7 +7,7 @@ use crate::objects::validate_branch_name;
 use std::fs;
 use std::path::Path;
 
-pub(crate) fn cmd_branch_in_repo(root: &Path, name: Option<String>, json: bool) -> Result<()> {
+pub(crate) fn cmd_branch_in_repo(root: &Path, name: Option<String>, format: Format) -> Result<()> {
     let heads_dir = root.join(".protovcs/refs/heads");
     fs::create_dir_all(&heads_dir)?;
     let (head_hash, current_branch) = resolve_head(root)?;
@@ -23,7 +24,19 @@ pub(crate) fn cmd_branch_in_repo(root: &Path, name: Option<String>, json: bool) 
                 }
             }
             branches.sort();
-            if json {
+            if format == Format::Markdown {
+                println!("## Branches\n");
+                for b in &branches {
+                    let mark = if current_branch.as_deref() == Some(b.as_str()) {
+                        " (current)"
+                    } else {
+                        ""
+                    };
+                    println!("- {}{}", output::code(b), mark);
+                }
+                return Ok(());
+            }
+            if format == Format::Json {
                 let current = current_branch.clone();
                 let detached = current.is_none();
                 let payload = serde_json::json!({
@@ -31,7 +44,7 @@ pub(crate) fn cmd_branch_in_repo(root: &Path, name: Option<String>, json: bool) 
                     "detached": detached,
                     "branches": branches
                 });
-                println!("{}", serde_json::to_string(&payload)?);
+                output::json(&payload)?;
                 return Ok(());
             }
             if branches.is_empty() {
