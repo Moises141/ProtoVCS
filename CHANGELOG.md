@@ -9,6 +9,8 @@ First beta of version control where a community decides what reaches `main`.
 - A signed list of the Host and Gates, changed only by majority
 - Proposals that anyone can send and Gates vote on
 - `clone`, `pull` and `push` against a community server
+- - `--json` and `--markdown` output for scripts and AI agents
+- A static Linux download that needs no system libraries
 
 **Before you rely on it**
 
