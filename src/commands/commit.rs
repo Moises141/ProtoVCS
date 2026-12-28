@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use chrono::Local;
 use crate::config;
+use crate::output::{self, Format};
 use crate::objects::{resolve_id, Kind};
 use crate::display::{safe, safe_line};
 use crate::objects::Person;
@@ -92,32 +93,53 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cmd_verify(root: &Path, commit_hash: &str) -> Result<()> {
+pub(crate) fn cmd_verify(root: &Path, commit_hash: &str, format: Format) -> Result<()> {
     let commit_hash = &resolve_id(root, commit_hash, Some(Kind::Commit))?;
     let commit = read_verified_commit(root, commit_hash)
         .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
 
     // Signature already verified by read_verified_commit
-    println!(
-        "Signature valid for key {}",
-        commit.committer.key.as_deref().unwrap_or_default()
-    );
-    if commit.author.key.is_none() {
-        println!("The author has no key: authorship is the signer's claim.");
-    }
+    let signer = commit.committer.key.as_deref().unwrap_or_default();
+    let author_proven = commit.author.key.is_some();
 
     // Verify tree hash
     let tree = read_verified_tree(root, &commit.tree)
         .with_context(|| format!("Failed to load or verify tree {}", commit.tree))?;
-    println!("Tree {} verified", commit.tree);
 
-    // Verify every blob referenced by the tree
-    for (path, blob_hash) in &tree.entries {
-        let _bytes = read_verified_blob(root, blob_hash)
+    // Verify every blob referenced by the tree, before reporting anything
+    let files: std::collections::BTreeMap<_, _> = tree.entries.iter().collect();
+    for (path, blob_hash) in &files {
+        read_verified_blob(root, blob_hash)
             .with_context(|| format!("Failed to verify blob {} for path {}", blob_hash, path))?;
-        println!("  blob {} ({}) ok", blob_hash, safe_line(path));
     }
 
-    println!("Commit {} is valid.", commit_hash);
+    match format {
+        Format::Json => output::json(&serde_json::json!({
+            "valid": true,
+            "commit": commit_hash,
+            "signer": signer,
+            "author_proven": author_proven,
+            "tree": commit.tree,
+            "files": files,
+        }))?,
+        Format::Markdown => println!(
+            "## Commit is valid\n\n- Commit: {}\n- Signer: {}\n- Author proven by key: {}\n- Files checked: {}",
+            output::code(commit_hash),
+            output::code(signer),
+            author_proven,
+            files.len()
+        ),
+        Format::Text => {
+            println!("Signature valid for key {}", signer);
+            if !author_proven {
+                println!("The author has no key: authorship is the signer's claim.");
+            }
+            println!("Tree {} verified", commit.tree);
+            for (path, blob_hash) in &files {
+                println!("  blob {} ({}) ok", blob_hash, safe_line(path));
+            }
+            println!("Commit {} is valid.", commit_hash);
+        }
+    }
     Ok(())
 }

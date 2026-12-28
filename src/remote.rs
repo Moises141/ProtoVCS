@@ -1,10 +1,11 @@
 //! Talking to a community server. Nothing the server says is taken on trust:
 //! member lists, approvals and commits are all checked locally.
 
-use crate::display::{safe, safe_line};
+use crate::display::safe;
 use crate::fsutil::write_file_atomic;
 use crate::identity::get_or_create_identity;
 use crate::members;
+use crate::output::Format;
 use crate::proposals::{self, Vote};
 use crate::repo::FORMAT;
 use crate::server::{Info, Push, Signed, Summary};
@@ -89,19 +90,9 @@ pub async fn push(root: &Path, branch: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub async fn list(root: &Path) -> Result<()> {
-    let proposals: Vec<Summary> = get(&address(root)?, "/proposals").await?;
-    for p in proposals {
-        println!(
-            "{} {}/{} approve, {} reject  {}",
-            safe_line(p.tip.get(..8).unwrap_or(&p.tip)),
-            p.approve,
-            p.needed,
-            p.reject,
-            safe_line(&p.title)
-        );
-    }
-    Ok(())
+pub async fn list(root: &Path, format: Format) -> Result<()> {
+    let found: Vec<Summary> = get(&address(root)?, "/proposals").await?;
+    proposals::print_summaries(&found, format)
 }
 
 /// Turn a short proposal ID from the server's list into the full one.

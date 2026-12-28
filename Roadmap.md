@@ -62,6 +62,7 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 - [ ] Block likely secrets at `add`
 - [ ] Rate limits and storage quotas on public endpoints
 - [ ] TLS
+- [ ] Post-quantum signatures for commits, member lists and votes (HTTPS key exchange already is)
 - [ ] Download only new history on `pull` and `fetch`
 - [ ] Stricter branch name validation
 - [ ] Clippy in CI

@@ -710,3 +710,42 @@ fn diff_shows_changed_lines_locally_and_for_proposals() {
     assert!(out.contains("+added") && out.contains("binary"), "{out}");
     assert!(repo.run_ok(&["--version"]).contains("0.1.0-beta.1"));
 }
+
+#[test]
+fn inspection_commands_offer_json_and_markdown() {
+    let repo = community("agent-output");
+    repo.write("a.txt", b"changed\n");
+    repo.write("odd`name.txt", b"x");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "```\n## fake heading \u{202e}"]);
+    let tip = branch_tip(&repo, "main");
+    repo.run_ok(&["proposal", "create"]);
+
+    let commands: [&[&str]; 9] = [
+        &["status"],
+        &["log"],
+        &["branch"],
+        &["diff"],
+        &["verify", &tip],
+        &["members", "show"],
+        &["proposal", "list"],
+        &["proposal", "show", &tip],
+        &["proposal", "diff", &tip],
+    ];
+    for command in commands {
+        let json = repo.run_ok(&[command, &["--json"]].concat());
+        assert_eq!(json.trim().lines().count(), 1, "{command:?}: {json}");
+        assert!(!json.contains('\u{202e}'), "{command:?}");
+        assert!(json.starts_with('{') || json.starts_with('['), "{json}");
+        let markdown = repo.run_ok(&[command, &["--markdown"]].concat());
+        assert!(!markdown.contains('\u{202e}'), "{command:?}");
+    }
+
+    let shown = repo.run_ok(&["--json", "proposal", "show", &tip]);
+    assert!(shown.contains("\"builds_on_main\":true") && shown.contains("\\u202e"), "{shown}");
+    // The fence grows past the backticks in the message, so it cannot close early.
+    assert!(repo.run_ok(&["proposal", "show", &tip, "--markdown"]).contains("````text"));
+    repo.run_err(&["status", "--json", "--markdown"]);
+    repo.run_err(&["add", "a.txt", "--json"]);
+    repo.run_err(&["branch", "new", "--markdown"]);
+}

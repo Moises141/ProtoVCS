@@ -1,6 +1,7 @@
 // src/log.rs
 use anyhow::{bail, Result};
 use crate::display::safe_line;
+use crate::output;
 use chrono::{FixedOffset, TimeZone};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -65,10 +66,23 @@ pub fn get_log(root: &Path) -> Result<Vec<LogEntry>> {
     Ok(entries)
 }
 
-/// Print commit history as pretty-printed JSON.
+/// Print commit history as JSON.
 pub fn print_log_json(entries: &[LogEntry]) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(entries)?);
-    Ok(())
+    output::json(&entries)
+}
+
+pub fn print_log_markdown(entries: &[LogEntry]) {
+    println!("## Log\n");
+    if entries.is_empty() {
+        println!("No commits yet.");
+    }
+    for entry in entries {
+        let author = &entry.commit.author;
+        println!("### {}\n", output::code(&entry.hash));
+        println!("- Author: {}", output::code(&author.name));
+        println!("- Date: {}", format_timestamp(author.time, author.offset));
+        println!("\n{}", output::block("text", &entry.commit.message));
+    }
 }
 
 /// Pretty-print the log to stdout in a git-like format.

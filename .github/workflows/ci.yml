@@ -42,3 +42,31 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: HTTPS and proxy check
+        if: runner.os == 'Linux'
+        run: bash scripts/https-check.sh target/release/proto
+
+  static-linux:
+    name: Static Linux binary
+    runs-on: ubuntu-latest
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Confirm nothing is dynamically linked
+        run: file target/x86_64-unknown-linux-musl/release/proto | grep -E "statically linked|static-pie"
+      - run: bash scripts/https-check.sh target/x86_64-unknown-linux-musl/release/proto
+
+  bare-container:
+    name: Clean container build and test
+    runs-on: ubuntu-latest
+    container: rust:slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test

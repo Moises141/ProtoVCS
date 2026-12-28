@@ -15,6 +15,8 @@ use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
 use crate::identity::get_or_create_identity;
 use crate::objects::{normalize_hash, read_object, write_object, Kind};
+use crate::output::{self, Format};
+use serde::Serialize;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -537,22 +539,70 @@ pub fn apply(root: &Path, file: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn show(root: &Path) -> Result<()> {
+#[derive(Serialize)]
+struct Change {
+    id: String,
+    action: &'static str,
+    time: i64,
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct View {
+    trusted_root: String,
+    host: String,
+    gates: Vec<String>,
+    /// Newest first. Every entry has been verified.
+    history: Vec<Change>,
+}
+
+pub fn show(root: &Path, format: Format) -> Result<()> {
     let records = history(root)?;
-    let (_, current) = &records[0];
-    let (root_id, _) = &records[records.len() - 1];
-    println!("Trusted root: {}", root_id);
-    println!("Host: {}", current.host);
-    for gate in &current.gates {
-        println!("Gate: {}", gate);
-    }
-    if current.gates.len() == 2 {
-        println!("Warning: with two Gates both must agree. Consider adding a third.");
-    }
-    println!("History (verified):");
-    for (id, record) in &records {
-        let reason = record.reason.as_deref().unwrap_or("");
-        println!("  {} {} {}", &id[..8], record.action.name(), safe_line(reason));
+    let (_, current) = records.first().context("Empty member list history")?;
+    let view = View {
+        trusted_root: records[records.len() - 1].0.clone(),
+        host: current.host.clone(),
+        gates: current.gates.iter().cloned().collect(),
+        history: records
+            .iter()
+            .map(|(id, r)| Change {
+                id: id.clone(),
+                action: r.action.name(),
+                time: r.time,
+                reason: r.reason.clone(),
+            })
+            .collect(),
+    };
+    match format {
+        Format::Json => output::json(&view)?,
+        Format::Markdown => {
+            println!("## Members\n");
+            println!("- Trusted root: {}", output::code(&view.trusted_root));
+            println!("- Host: {}", output::code(&view.host));
+            for gate in &view.gates {
+                println!("- Gate: {}", output::code(gate));
+            }
+            println!("\n### History (verified)\n");
+            for c in &view.history {
+                let reason = c.reason.as_deref().unwrap_or("");
+                println!("- {} {} {}", output::code(&c.id), c.action, output::code(reason));
+            }
+        }
+        Format::Text => {
+            println!("Trusted root: {}", view.trusted_root);
+            println!("Host: {}", view.host);
+            for gate in &view.gates {
+                println!("Gate: {}", gate);
+            }
+            if view.gates.len() == 2 {
+                println!("Warning: with two Gates both must agree. Consider adding a third.");
+            }
+            println!("History (verified):");
+            for c in &view.history {
+                let reason = c.reason.as_deref().unwrap_or("");
+                println!("  {} {} {}", &c.id[..8], c.action, safe_line(reason));
+            }
+        }
     }
     Ok(())
 }

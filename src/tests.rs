@@ -1,3 +1,4 @@
+use crate::output::Format;
 use crate::commands::add::cmd_add_in_repo;
 use crate::commands::branch::cmd_branch_in_repo;
 use crate::commands::checkout::cmd_checkout_in_repo;
@@ -80,7 +81,7 @@ fn validate_rel_path_rejects_traversal_and_metadata() {
 fn checkout_blocks_untracked_file_overwrite() {
     let root = make_repo("untracked-collision");
     let c1 = commit_snapshot(&root, &[("a.txt", b"v1")], "c1");
-    cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
+    cmd_branch_in_repo(&root, Some("feature".into()), Format::Text).unwrap();
     let _c2 = commit_snapshot(&root, &[("a.txt", b"v1"), ("b.txt", b"tracked")], "c2");
 
     cmd_checkout_in_repo(&root, "feature").unwrap();
@@ -98,7 +99,7 @@ fn checkout_blocks_untracked_file_overwrite() {
 fn checkout_handles_file_dir_transition() {
     let root = make_repo("file-dir");
     let _c1 = commit_snapshot(&root, &[("item", b"file-contents")], "file");
-    cmd_branch_in_repo(&root, Some("with-dir".into()), false).unwrap();
+    cmd_branch_in_repo(&root, Some("with-dir".into()), Format::Text).unwrap();
     cmd_checkout_in_repo(&root, "with-dir").unwrap();
 
     fs::remove_file(root.join("item")).unwrap();
@@ -260,8 +261,8 @@ fn reset_and_restore_roundtrip() {
 fn branch_and_checkout_switch_and_detach() {
     let root = make_repo("branch-checkout");
     let c1 = commit_snapshot(&root, &[("a.txt", b"first")], "c1");
-    cmd_branch_in_repo(&root, Some("feature".into()), false).unwrap();
-    assert!(cmd_branch_in_repo(&root, Some("../bad".into()), false).is_err());
+    cmd_branch_in_repo(&root, Some("feature".into()), Format::Text).unwrap();
+    assert!(cmd_branch_in_repo(&root, Some("../bad".into()), Format::Text).is_err());
 
     let c2 = commit_snapshot(&root, &[("a.txt", b"second"), ("b.txt", b"only-main")], "c2");
 
