@@ -749,3 +749,77 @@ fn inspection_commands_offer_json_and_markdown() {
     repo.run_err(&["add", "a.txt", "--json"]);
     repo.run_err(&["branch", "new", "--markdown"]);
 }
+
+/// `main` and `work` each gain a commit after a shared base.
+fn diverged(name: &str, ours: &str, theirs: &str) -> TempRepo {
+    let repo = community(name);
+    repo.run_ok(&["branch", "work"]);
+    repo.run_ok(&["checkout", "work"]);
+    commit_file(&repo, theirs, "theirs");
+    repo.run_ok(&["checkout", "main"]);
+    commit_file(&repo, ours, "ours");
+    repo
+}
+
+#[test]
+fn separate_changes_merge_into_a_commit_with_two_parents() {
+    let repo = diverged("merge-clean", "mine.txt", "their.txt");
+    repo.run_ok(&["merge", "work"]);
+    assert_eq!(repo.read("mine.txt"), b"ours");
+    assert_eq!(repo.read("their.txt"), b"theirs");
+    let commit = repo.run_ok(&["cat", &branch_tip(&repo, "main")]);
+    assert_eq!(commit.lines().filter(|l| l.starts_with("parent ")).count(), 2);
+    assert!(repo.run_ok(&["status"]).contains("clean"));
+    assert!(repo.run_ok(&["merge", "work"]).contains("up to date"));
+    // The other branch can simply move forward.
+    repo.run_ok(&["checkout", "work"]);
+    assert!(repo.run_ok(&["merge", "main"]).contains("Fast-forwarded"));
+    assert_eq!(repo.read("mine.txt"), b"ours");
+}
+
+#[test]
+fn a_conflict_or_unsaved_work_leaves_everything_alone() {
+    let repo = diverged("merge-conflict", "a.txt", "a.txt");
+    let before = branch_tip(&repo, "main");
+    assert!(repo.run_err(&["merge", "work"]).contains("a.txt"));
+    assert_eq!(branch_tip(&repo, "main"), before);
+    assert_eq!(repo.read("a.txt"), b"ours");
+
+    let repo = diverged("merge-dirty", "mine.txt", "their.txt");
+    let before = branch_tip(&repo, "main");
+    repo.write("a.txt", b"draft");
+    repo.run_err(&["merge", "work"]);
+    assert_eq!(branch_tip(&repo, "main"), before);
+    assert_eq!(repo.read("a.txt"), b"draft");
+}
+
+#[test]
+fn a_contributor_left_behind_can_merge_and_propose_again() {
+    let repo = diverged("merge-approved", "approved.txt", "feature.txt");
+    // main is approved while `work` is still based on the old commit.
+    approve_and_merge(&repo, "main");
+    repo.run_ok(&["checkout", "work"]);
+    repo.run_ok(&["merge", "--approved"]);
+    approve_and_merge(&repo, "work");
+    assert!(repo.run_ok(&["proposal", "verify"]).contains("3 approved"));
+}
+
+#[test]
+fn log_shows_both_sides_of_a_merge() {
+    let repo = diverged("merge-log", "mine.txt", "their.txt");
+    let ours = branch_tip(&repo, "main");
+    let theirs = branch_tip(&repo, "work");
+    repo.run_ok(&["merge", "work"]);
+
+    let full = repo.run_ok(&["log", "--oneline"]);
+    let lines: Vec<&str> = full.lines().collect();
+    assert_eq!(lines.len(), 4, "{full}");
+    assert!(lines[0].contains("Merge work into main"));
+    assert!(lines[3].ends_with("base"), "the shared commit comes last: {full}");
+    assert!(full.contains(&theirs[..8]) && full.contains(&ours[..8]));
+    assert!(repo.run_ok(&["log"]).contains(&format!("Merge:  {} {}", &ours[..8], &theirs[..8])));
+
+    let first = repo.run_ok(&["log", "--oneline", "--first-parent"]);
+    assert_eq!(first.lines().count(), 3);
+    assert!(!first.contains(&theirs[..8]));
+}

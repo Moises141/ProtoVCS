@@ -6,6 +6,7 @@ mod fsutil;
 mod identity;
 mod log;
 mod members;
+mod merge;
 mod objects;
 mod output;
 mod proposals;
@@ -94,6 +95,14 @@ enum Commands {
     Branch {
         name: Option<String>,
     },
+    /// Merge another line of history into the current branch
+    Merge {
+        /// A branch or commit
+        target: Option<String>,
+        /// Merge the community's approved main instead
+        #[arg(long)]
+        approved: bool,
+    },
     /// Switch to an existing branch or commit (detached HEAD)
     Checkout {
         target: String,
@@ -102,6 +111,9 @@ enum Commands {
         /// Show a one-line summary per commit
         #[arg(short = '1', long = "oneline")]
         oneline: bool,
+        /// Follow only the first parent of merges
+        #[arg(long)]
+        first_parent: bool,
     },
     /// Verify a commit's signature, tree hash, and referenced blobs
     Verify {
@@ -374,6 +386,7 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_restore_in_repo(&root, paths)
         }
+        Commands::Merge { target, approved } => merge::run(&find_repo_root()?, target, approved),
         Commands::Branch { name } => {
             let root = find_repo_root()?;
             cmd_branch_in_repo(&root, name, format)
@@ -382,9 +395,12 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_checkout_in_repo(&root, &target)
         }
-        Commands::Log { oneline } => {
+        Commands::Log {
+            oneline,
+            first_parent,
+        } => {
             let root = find_repo_root()?;
-            let entries = log::get_log(&root)?;
+            let entries = log::get_log(&root, first_parent)?;
             match format {
                 Format::Json => log::print_log_json(&entries)?,
                 Format::Markdown => log::print_log_markdown(&entries),

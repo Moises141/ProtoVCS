@@ -4,7 +4,7 @@ use crate::display::safe_line;
 use crate::output;
 use chrono::{FixedOffset, TimeZone};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 use crate::objects::{read_verified_commit, resolve_head, Commit};
@@ -20,50 +20,75 @@ pub struct LogEntry {
     pub branch: Option<String>,
 }
 
-/// Walk commit history from HEAD backward, following first-parent links.
-/// Returns entries in reverse-chronological order (newest first).
-pub fn get_log(root: &Path) -> Result<Vec<LogEntry>> {
-    let (start_hash, branch) = resolve_head(root)?;
-
-    let start_hash = match start_hash {
-        Some(h) => h,
-        None => return Ok(Vec::new()), // no commits yet
+/// Commit history from HEAD, newest first, including both sides of every
+/// merge. A commit is never listed before one that builds on it, even when
+/// clocks disagree. With `first_parent`, merged-in history is left out.
+pub fn get_log(root: &Path, first_parent: bool) -> Result<Vec<LogEntry>> {
+    let (start, branch) = resolve_head(root)?;
+    let Some(start) = start else {
+        return Ok(Vec::new()); // no commits yet
+    };
+    let followed = |commit: &Commit| {
+        let limit = if first_parent { 1 } else { commit.parents.len() };
+        commit.parents.iter().take(limit).cloned().collect::<Vec<_>>()
     };
 
-    let mut entries = Vec::new();
-    let mut visited = HashSet::new();
-    let mut current_hash = start_hash;
-    let mut first = true;
-
-    loop {
-        if !visited.insert(current_hash.clone()) {
-            bail!(
-                "Corrupt commit history: cycle detected at commit {}",
-                current_hash
-            );
+    // Load the history, counting how many listed commits build on each one.
+    let mut commits = HashMap::new();
+    let mut children: HashMap<String, usize> = HashMap::new();
+    let mut pending = vec![start.clone()];
+    while let Some(id) = pending.pop() {
+        if commits.contains_key(&id) {
+            continue;
         }
-
-        let commit = read_verified_commit(root, &current_hash)?;
-
-        // Peek at the first parent before we move current_hash.
-        let next_hash = commit.parents.first().cloned();
-
-        entries.push(LogEntry {
-            hash: current_hash,
-            is_head: first,
-            branch: if first { branch.clone() } else { None },
-            commit,
-        });
-
-        first = false;
-
-        match next_hash {
-            Some(h) => current_hash = h,
-            None => break, // root commit — we're done
+        let commit = read_verified_commit(root, &id)?;
+        for parent in followed(&commit) {
+            *children.entry(parent.clone()).or_default() += 1;
+            pending.push(parent);
         }
+        commits.insert(id, commit);
     }
 
+    // Among the commits whose children are all listed, take the newest.
+    let mut ready = BinaryHeap::new();
+    if let Some(commit) = commits.get(&start) {
+        ready.push((commit.committer.time, start.clone()));
+    }
+    let mut entries: Vec<LogEntry> = Vec::new();
+    while let Some((_, hash)) = ready.pop() {
+        let Some(commit) = commits.remove(&hash) else {
+            continue;
+        };
+        for parent in followed(&commit) {
+            if let Some(count) = children.get_mut(&parent) {
+                *count -= 1;
+                if *count == 0 && let Some(next) = commits.get(&parent) {
+                    ready.push((next.committer.time, parent));
+                }
+            }
+        }
+        let is_head = entries.is_empty();
+        entries.push(LogEntry {
+            hash,
+            is_head,
+            branch: if is_head { branch.clone() } else { None },
+            commit,
+        });
+    }
+    if !commits.is_empty() {
+        bail!("Corrupt commit history: cycle detected");
+    }
     Ok(entries)
+}
+
+/// The "Merge: aaaa bbbb" line, for commits with more than one parent.
+fn merge_line(commit: &Commit) -> Option<String> {
+    let short: Vec<&str> = commit
+        .parents
+        .iter()
+        .map(|p| p.get(..8).unwrap_or(p))
+        .collect();
+    (short.len() > 1).then(|| short.join(" "))
 }
 
 /// Print commit history as JSON.
@@ -79,6 +104,9 @@ pub fn print_log_markdown(entries: &[LogEntry]) {
     for entry in entries {
         let author = &entry.commit.author;
         println!("### {}\n", output::code(&entry.hash));
+        if let Some(parents) = merge_line(&entry.commit) {
+            println!("- Merge of: {}", output::code(&parents));
+        }
         println!("- Author: {}", output::code(&author.name));
         println!("- Date: {}", format_timestamp(author.time, author.offset));
         println!("\n{}", output::block("text", &entry.commit.message));
@@ -117,6 +145,9 @@ fn print_entry(entry: &LogEntry) {
     };
 
     println!("\x1b[33mcommit {}{}\x1b[0m", entry.hash, decoration);
+    if let Some(parents) = merge_line(&entry.commit) {
+        println!("Merge:  {}", parents);
+    }
     let author = &entry.commit.author;
     println!(
         "Author: {} <{}>",
@@ -173,7 +204,7 @@ mod tests {
     fn missing_branch_ref_returns_empty_history() {
         let root = make_repo("missing-ref");
         fs::write(root.join(".protovcs/HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert!(get_log(&root).unwrap().is_empty());
+        assert!(get_log(&root, false).unwrap().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -190,7 +221,7 @@ mod tests {
         fs::write(root.join(".protovcs/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(root.join(".protovcs/refs/heads/main"), &hash).unwrap();
 
-        let err = get_log(&root).unwrap_err();
+        let err = get_log(&root, false).unwrap_err();
         assert!(
             err.to_string().contains("Corrupt object"),
             "unexpected error: {err}"
@@ -209,7 +240,7 @@ mod tests {
         let h2 = c2.store(&root).unwrap();
         fs::write(root.join(".protovcs/HEAD"), &h2).unwrap();
 
-        let entries = get_log(&root).unwrap();
+        let entries = get_log(&root, false).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].hash, h2);
         assert!(entries[0].is_head);

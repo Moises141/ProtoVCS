@@ -164,6 +164,17 @@ Commit messages, names, paths and comments are written by other people. An agent
 
 See [AGENTS.md](AGENTS.md) for building and scripted use.
 
+## Merging
+
+```bash
+proto merge <branch-or-commit>
+proto pull && proto merge --approved   # catch up with the community's main
+```
+
+`log` lists both sides of a merge; `log --first-parent` follows only your own line.
+
+Changes to different files merge automatically. If both sides changed the same file, nothing is merged and the files are listed. Merging lines within a file and resolving conflicts are not available yet.
+
 ## Community Server
 
 Anyone can read. Every write is signed, so there are no accounts or logins.

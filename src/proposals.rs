@@ -93,7 +93,7 @@ struct Decision {
 }
 
 /// Every commit reachable from `tip`, including `tip` itself.
-fn ancestors(root: &Path, tip: &str) -> Result<HashSet<String>> {
+pub(crate) fn ancestors(root: &Path, tip: &str) -> Result<HashSet<String>> {
     let mut seen = HashSet::new();
     let mut queue = VecDeque::from([tip.to_string()]);
     while let Some(id) = queue.pop_front() {
@@ -658,7 +658,7 @@ pub fn print_summaries(proposals: &[Summary], format: Format) -> Result<()> {
     Ok(())
 }
 
-fn main_tip(root: &Path) -> Result<Option<String>> {
+pub(crate) fn main_tip(root: &Path) -> Result<Option<String>> {
     Ok(verified_decisions(root)?.first().map(|(_, tip)| tip.clone()))
 }
 
