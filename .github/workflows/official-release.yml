@@ -1,7 +1,8 @@
 name: Official Release
 
-# Builds the Linux and Windows binaries, tags the commit on main, and publishes
-# a full GitHub release. Pre-release tags stay on the Release workflow.
+# Builds the Linux and Windows binaries and publishes a full GitHub release.
+# Run it from main. If the tag already exists, the binaries are attached to it.
+# Pre-release tags stay on the Release workflow.
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +10,10 @@ on:
         description: Official version, for example 1.0.0
         required: true
         type: string
+  push:
+    tags:
+      - "v*"
+      - "!v*-*"
 
 permissions:
   contents: write
@@ -16,13 +21,32 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.os }}
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Use the tagged commit when the tag already exists
+        env:
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Official versions look like 1.0.0, not a pre-release suffix."
+            exit 1
+          fi
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            git checkout --detach "refs/tags/${tag}"
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -71,12 +95,13 @@ jobs:
   publish:
     name: Tag and publish
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/download-artifact@v4
         with:
@@ -86,7 +111,7 @@ jobs:
       - name: Tag and publish official release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
           version="${VERSION#v}"
@@ -96,14 +121,19 @@ jobs:
           fi
           tag="v${version}"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            echo "Tag ${tag} already exists."
-            exit 1
+            git checkout --detach "refs/tags/${tag}"
+          else
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              tag -a "$tag" -m "ProtoVCS ${tag}"
+            git push origin "$tag"
           fi
-          git -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            tag -a "$tag" -m "ProtoVCS ${tag}"
-          git push origin "$tag"
           cd dist
           sha256sum proto-* > SHA256SUMS
-          gh release create "$tag" proto-* SHA256SUMS \
-            --verify-tag --latest --title "ProtoVCS ${tag}" --notes-file ../CHANGELOG.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" proto-linux-x86_64.tar.gz proto-windows-x86_64.zip SHA256SUMS --clobber
+            gh release edit "$tag" --draft=false --prerelease=false --latest
+          else
+            gh release create "$tag" proto-linux-x86_64.tar.gz proto-windows-x86_64.zip SHA256SUMS \
+              --verify-tag --latest --title "ProtoVCS ${tag}" --notes-file ../CHANGELOG.md
+          fi
