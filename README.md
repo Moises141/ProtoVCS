@@ -7,9 +7,9 @@ ProtoVCS is an experimental decentralized version control system (VCS) built in 
 ## Key Features
 
 - **Cryptographic Identities:** Every node generates a unique Ed25519 keypair (`.protovcs/identity.key`) for signing commits, member lists, pushes, votes and merge requests.
-- **Git-Like Local Workflow:** `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, and `checkout` backed by content-addressed SHA-256 blobs, trees, and commits.
-- **Working-tree handling:** Atomic temp-file writes, strict 64-character SHA-256 hash validation, commit/tree hash and signature checks, path-traversal guards, refusal to store symbolic links, untracked-file collision checks during `checkout`, and cycle detection during `log`. `.protovcs/` and `.git/` are excluded at any depth.
-- **Community Server:** open reading, signed pushes and votes, Gate-only merging and size limits. Copies verify what they receive.
+- **Git-Like Local Workflow:** `init`, `add`, `commit`, `status`, `log`, `reset`, `restore`, `branch`, `checkout`, and `merge` backed by content-addressed SHA-256 blobs, trees, and commits.
+- **Working-tree handling:** Atomic temp-file writes, streaming blob storage, strict 64-character SHA-256 hash validation, commit/tree hash and signature checks, path-traversal guards, refusal to store symbolic links, untracked-file collision checks during `checkout`, and cycle detection during `log`. `.protovcs/` and `.git/` are excluded at any depth. `.gitignore` and `.protoignore` are honored.
+- **Community Server:** open reading, signed pushes and votes, Gate-only merging, replay protection, rate limits, and size limits. Copies verify what they receive.
 - **Cross-Platform Rust Tests:** Unit and end-to-end integration test suites under `src/` and `tests/` that run identically on Windows, Linux, and macOS via `cargo test`.
 
 ## Project Structure
@@ -23,6 +23,9 @@ ProtoVCS/
 │   ├── members.rs       # signed member list
 │   ├── proposals.rs     # proposals, votes, decision chain
 │   ├── merge.rs         # three-way merge
+│   ├── ignore.rs        # .gitignore and .protoignore
+│   ├── secrets.rs       # secret warnings at add
+│   ├── gitimport.rs     # one-way Git import
 │   ├── server.rs        # community server
 │   └── remote.rs        # clone, pull, push, remote voting
 ├── tests/
@@ -68,11 +71,16 @@ The compiled binary will be available at `target/release/proto` (or `target\rele
 ./target/release/proto reset path/to/file
 ./target/release/proto restore path/to/file
 
-# Create, list, and switch branches (or checkout a 64-char commit hash)
+# Create, list, rename, delete, and switch branches (or checkout a 64-char commit hash)
 ./target/release/proto branch
-./target/release/proto branch feature
-./target/release/proto checkout feature
+./target/release/proto branch feature/foo
+./target/release/proto branch -m feature/foo feature/bar
+./target/release/proto checkout feature/bar
+./target/release/proto checkout main
+./target/release/proto branch -d feature/bar
 ```
+
+`branch -d` deletes a branch that is already merged into `HEAD`. `branch -D` deletes it anyway. Names may contain `/`. Windows reserved names such as `CON` and `NUL` are refused.
 
 ## Excluded Paths
 
@@ -87,7 +95,20 @@ ProtoVCS never stages these:
 
 `add` warns when a file looks like a private key or access token. The file is still staged so you can unstage it yourself.
 
-`proto import-git` copies Git history one way into an empty ProtoVCS repository and writes `.protovcs/git-map`. `proto migrate` upgrades an older format mark to the current one.
+## Import, migrate, and remotes
+
+```bash
+proto import-git ../old-git-repo     # one-way; writes .protovcs/git-map
+proto migrate                        # format 1 or unmarked -> format 2
+proto config --list
+proto config --unset user.email
+proto config --global user.name "Your Name"
+proto remote add backup http://host:3333
+proto remote list
+proto pull --remote backup
+```
+
+`import-git` needs an empty ProtoVCS repository and a local Git install. It signs the imported commits with this node's key and skips symbolic links and submodules.
 
 ## File Modes
 
@@ -112,7 +133,7 @@ proto config user.name "Your Name"
 proto config user.email you@example.com
 ```
 
-Repositories from earlier versions are not supported. Move `.protovcs` aside, run `init` again, and copy `identity.key` back to keep your identity.
+If a repository still has format `1` or no format mark, run `proto migrate`. If migrate refuses the repository, move `.protovcs` aside, run `init` again, and copy `identity.key` back to keep your identity.
 
 ## Members
 
@@ -125,7 +146,7 @@ proto members sign change.txt     # each signing Gate
 proto members apply change.txt
 proto members show
 
-# Until syncing exists, share the list as a file
+# Share the list as a file, or pull it from the community server
 proto members export -o members.json
 proto members import members.json --trust <root_id>   # --trust the first time
 ```
@@ -209,7 +230,9 @@ proto proposal merge <id> --remote
 
 Get `<root_id>` from somewhere you already trust, such as the project's website. The copy checks member lists, approvals and commits itself.
 
-Server limits: 32 MiB per request, 5 open proposals per key, 100 in total and 1 GiB of storage. The server operator can free places with `proposal drop <id>`.
+Server limits: 32 MiB for a push, 16 KiB for a vote, 4 KiB for a merge, 5 open proposals per key, 100 in total and 1 GiB of storage. The server rate-limits by client address. Push and merge requests carry a timestamp, expiry and nonce, so a captured request cannot be replayed. A remote merge must name the full 64-character commit ID. The server operator can free places with `proposal drop <id>`.
+
+`pull` and `proposal fetch` ask the server only for objects this copy does not already have.
 
 Traffic is plain HTTP. Signatures stop tampering with approvals and commits, but not eavesdropping, and a server can withhold updates. Put it behind a TLS proxy before exposing it.
 

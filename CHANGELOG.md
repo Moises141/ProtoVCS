@@ -14,9 +14,9 @@ First beta of version control where a community decides what reaches `main`.
 
 **Before you rely on it**
 
-- This is a beta. Formats may change without a way to upgrade, so keep another copy of your work.
+- This is a beta. Run `proto migrate` on an older format mark. Keep another copy of important work.
 - It has not had an independent security review.
 - The server speaks plain HTTP. Put it behind a TLS proxy.
 - `merge` can combine divergent work, including different lines of one file. Overlapping edits still need a manual fix.
-- `pull` and `fetch` download the full history every time.
-- There is no import from Git yet.
+- `pull` and `fetch` ask only for objects this copy does not already have.
+- `import-git` copies Git history one way. It does not write back to Git.
