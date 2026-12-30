@@ -26,6 +26,7 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 
 - [x] Record the executable bit (patch 4)
 - [x] Split `main.rs` into modules, with no change in behavior
+- [x] Merge commits and line-level `merge`
 
 ## Milestone 1: new object format
 
@@ -48,23 +49,24 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 - [x] Sync commits and branches between nodes (replaces single-file push)
 - [x] Proposals that anyone can submit
 - [x] Gate approval required to move `main`
-- [ ] `diff`, so Gates can review
-- [ ] Merge commits and `merge`
+- [x] `diff`, so Gates can review
+- [x] Merge commits and `merge` (line merging and conflict markers prototyped)
+- [x] `log` shows both sides of a merge
 
 ## Milestone 4: move over from Git
 
-- [ ] `.protoignore`, and reading existing `.gitignore` files
-- [ ] One-way `import` from Git, keeping original commit IDs, signed as an import
-- [ ] Decide how to handle symlinks and submodules
+- [x] `.protoignore`, and reading existing `.gitignore` files
+- [x] One-way `import` from Git, keeping original commit IDs, signed as an import
+- [x] Symlinks and submodules are refused; ProtoVCS does not store them
 
 ## Ongoing hardening
 
-- [ ] Block likely secrets at `add`
-- [ ] Rate limits and storage quotas on public endpoints
+- [x] Warn about likely secrets at `add`
+- [x] Rate limits and storage quotas on public endpoints
 - [ ] TLS
 - [ ] Post-quantum signatures for commits, member lists and votes (HTTPS key exchange already is)
-- [ ] Download only new history on `pull` and `fetch`
-- [ ] Stricter branch name validation
+- [x] Download only new history on `pull` and `fetch`
+- [x] Stricter branch name validation
 - [ ] Clippy in CI
 
 ## Later

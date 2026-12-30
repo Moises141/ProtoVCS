@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use crate::fsutil::clean_path;
 use crate::fsutil::validate_rel_path;
+use crate::ignore::Ignore;
 use crate::objects::Index;
 use crate::objects::is_executable;
 use crate::repo::find_repo_root;
@@ -22,7 +23,10 @@ pub(crate) fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &
     }
     let meta = fs::symlink_metadata(file)?;
     if meta.file_type().is_symlink() {
-        anyhow::bail!("Refusing to stage symlink: {:?}", file);
+        anyhow::bail!(
+            "Refusing to stage symlink: {:?}. ProtoVCS does not store symbolic links.",
+            file
+        );
     }
     let rel_path = file
         .strip_prefix(root)?
@@ -32,6 +36,13 @@ pub(crate) fn stage_file(root: &Path, protovcs_dir: &Path, file: &Path, index: &
     if is_protected_path(&rel_path) {
         anyhow::bail!("Refusing to stage excluded path: {:?}", rel_path);
     }
+    let mut sample = Vec::new();
+    {
+        use std::io::Read;
+        let mut file_in = fs::File::open(file)?;
+        file_in.by_ref().take(2 * 1024 * 1024).read_to_end(&mut sample)?;
+    }
+    crate::secrets::warn_if_secret(&rel_path, &sample);
     let hash = store_blob(root, file)?;
     index.entries.insert(rel_path.clone(), hash);
     // Without Unix permissions, keep whatever mode is already recorded.
@@ -49,6 +60,7 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
     let canonical_root = clean_path(fs::canonicalize(root)?);
     let protovcs_dir = canonical_root.join(".protovcs");
     let mut index = load_index(&canonical_root)?;
+    let ignore = Ignore::load(&canonical_root)?;
 
     for path in paths {
         let abs_path = if path.is_absolute() {
@@ -78,7 +90,10 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             }
         };
         if meta.file_type().is_symlink() {
-            anyhow::bail!("Refusing to add symlink: {:?}", abs_path);
+            anyhow::bail!(
+                "Refusing to add symlink: {:?}. ProtoVCS does not store symbolic links.",
+                abs_path
+            );
         }
 
         let canonical = clean_path(
@@ -107,21 +122,43 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
             };
 
             let mut seen = HashSet::new();
+            let tracked: HashSet<String> = index.entries.keys().cloned().collect();
             for entry_res in WalkDir::new(&canonical)
                 .into_iter()
                 .filter_entry(|e| {
-                    e.path()
-                        .strip_prefix(&canonical_root)
-                        .map_or(true, |rel| !is_protected_path(&rel.to_string_lossy()))
+                    let Ok(rel) = e.path().strip_prefix(&canonical_root) else {
+                        return true;
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if is_protected_path(&rel) {
+                        return false;
+                    }
+                    if ignore.ignored(&rel, e.file_type().is_dir())
+                        && !tracked_or_parent(&tracked, &rel)
+                    {
+                        return false;
+                    }
+                    true
                 })
             {
                 let entry = entry_res.with_context(|| {
                     format!("Failed while traversing directory {:?}", canonical)
                 })?;
                 if entry.file_type().is_symlink() {
-                    anyhow::bail!("Refusing to traverse symlink: {:?}", entry.path());
+                    anyhow::bail!(
+                        "Refusing to traverse symlink: {:?}. ProtoVCS does not store symbolic links.",
+                        entry.path()
+                    );
                 }
                 if entry.file_type().is_file() {
+                    let rel_path = entry
+                        .path()
+                        .strip_prefix(&canonical_root)?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if ignore.ignored(&rel_path, false) && !index.entries.contains_key(&rel_path) {
+                        continue;
+                    }
                     let rel = stage_file(&canonical_root, &protovcs_dir, entry.path(), &mut index)?;
                     seen.insert(rel);
                 }
@@ -141,6 +178,16 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
                 }
             });
         } else if canonical.is_file() {
+            let rel = canonical
+                .strip_prefix(&canonical_root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ignore.ignored(&rel, false) && !index.entries.contains_key(&rel) {
+                anyhow::bail!(
+                    "Refusing to stage ignored path {:?}. Track it first or change the ignore rules.",
+                    rel
+                );
+            }
             stage_file(&canonical_root, &protovcs_dir, &canonical, &mut index)?;
         }
     }
@@ -152,6 +199,14 @@ pub(crate) fn cmd_add_in_repo(root: &Path, paths: Vec<PathBuf>) -> Result<()> {
 
     save_index(&canonical_root, &index)?;
     Ok(())
+}
+
+fn tracked_or_parent(tracked: &HashSet<String>, rel: &str) -> bool {
+    if tracked.contains(rel) {
+        return true;
+    }
+    let prefix = format!("{}/", rel);
+    tracked.iter().any(|k| k.starts_with(&prefix))
 }
 
 pub(crate) fn cmd_add(paths: Vec<PathBuf>) -> Result<()> {

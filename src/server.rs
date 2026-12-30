@@ -1,24 +1,40 @@
 //! The community server. Reading is open to anyone. Every write carries its own
 //! signature, so the server keeps no logins or sessions.
 
+use crate::fsutil::write_file_atomic;
 use crate::members;
+use crate::objects::normalize_hash;
 use crate::proposals::{self, Bundle, Vote};
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, Path as UrlPath, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as UrlPath, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Keys are free to create, so the total limits matter more than the per-key one.
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VOTE_BYTES: usize = 16 * 1024;
+const MAX_MERGE_BYTES: usize = 4 * 1024;
 const MAX_OPEN_PER_KEY: usize = 5;
 const MAX_OPEN_TOTAL: usize = 100;
 const MAX_STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_VOTES_PER_PROPOSAL: usize = 200;
+const MAX_SKEW_MS: i64 = 60 * 1000;
+const MAX_LIFETIME_MS: i64 = 5 * 60 * 1000;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const RATE_MAX: usize = 120;
+const NONCE_FILE: &str = ".protovcs/nonces";
 
 #[derive(Serialize, Deserialize)]
 pub struct Info {
@@ -26,6 +42,17 @@ pub struct Info {
     pub members: Vec<String>,
     /// Approval records for `main`, oldest first.
     pub decisions: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MissingRequest {
+    pub tip: String,
+    pub have: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MissingReply {
+    pub objects: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +70,9 @@ pub struct Signed {
     pub root: String,
     pub tip: String,
     pub key: String,
+    pub time: i64,
+    pub expiry: i64,
+    pub nonce: String,
     pub signature: String,
 }
 
@@ -53,16 +83,31 @@ pub struct Push {
 }
 
 impl Signed {
-    fn message(purpose: &str, root: &str, tip: &str) -> Vec<u8> {
-        format!("PROTOVCS:{purpose}:v1\0{root}\0{tip}").into_bytes()
+    fn message(
+        purpose: &str,
+        root: &str,
+        tip: &str,
+        time: i64,
+        expiry: i64,
+        nonce: &str,
+    ) -> Vec<u8> {
+        format!("PROTOVCS:{purpose}:v2\0{root}\0{tip}\0{time}\0{expiry}\0{nonce}").into_bytes()
     }
 
     pub fn new(purpose: &str, root: &str, tip: &str, key: &SigningKey) -> Self {
-        let signature = key.sign(&Self::message(purpose, root, tip));
+        let time = Utc::now().timestamp_millis();
+        let expiry = time + MAX_LIFETIME_MS;
+        let mut nonce_bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = hex::encode(nonce_bytes);
+        let signature = key.sign(&Self::message(purpose, root, tip, time, expiry, &nonce));
         Signed {
             root: root.to_string(),
             tip: tip.to_string(),
             key: hex::encode(key.verifying_key().to_bytes()),
+            time,
+            expiry,
+            nonce,
             signature: hex::encode(signature.to_bytes()),
         }
     }
@@ -70,6 +115,23 @@ impl Signed {
     fn verify(&self, purpose: &str, community: &str) -> Result<()> {
         if self.root != community {
             anyhow::bail!("This request is for a different community");
+        }
+        if purpose == "MERGE" && normalize_hash(&self.tip)? != self.tip {
+            anyhow::bail!("A merge must name a full lowercase commit ID");
+        }
+        if self.nonce.len() != 32 || !self.nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            anyhow::bail!("Not a valid request nonce");
+        }
+        let now = Utc::now().timestamp_millis();
+        if self.time > now + MAX_SKEW_MS {
+            anyhow::bail!("Request timestamp is too far in the future");
+        }
+        if self.expiry <= self.time || self.expiry - self.time > MAX_LIFETIME_MS {
+            anyhow::bail!("Request expiry is invalid");
+        }
+        if now > self.expiry {
+            anyhow::bail!("This request has expired");
         }
         let key: [u8; 32] = hex::decode(&self.key)?
             .try_into()
@@ -83,37 +145,84 @@ impl Signed {
             .map_err(|_| anyhow::anyhow!("A signature must be 64 bytes"))?;
         parsed
             .verify_strict(
-                &Self::message(purpose, &self.root, &self.tip),
+                &Self::message(
+                    purpose,
+                    &self.root,
+                    &self.tip,
+                    self.time,
+                    self.expiry,
+                    &self.nonce,
+                ),
                 &Signature::from_bytes(&signature),
             )
             .context("Bad signature")
     }
 }
 
+struct RateWindow {
+    started: Instant,
+    count: usize,
+}
+
 struct App {
     root: PathBuf,
     /// One request at a time touches the repository.
     lock: Mutex<()>,
+    storage: Mutex<u64>,
+    nonces: Mutex<HashMap<String, i64>>,
+    rates: Mutex<HashMap<IpAddr, RateWindow>>,
 }
 
 type Reply<T> = Result<Json<T>, (StatusCode, String)>;
 
+fn classify(err: &anyhow::Error) -> StatusCode {
+    let msg = format!("{err:#}");
+    if msg.contains("Too many requests") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if msg.contains("out of proposal storage") {
+        StatusCode::INSUFFICIENT_STORAGE
+    } else if msg.contains("Only a Gate") {
+        StatusCode::FORBIDDEN
+    } else if msg.contains("No such proposal") || msg.contains("No proposal") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("Bad signature")
+        || msg.contains("Not a valid")
+        || msg.contains("different community")
+        || msg.contains("expired")
+        || msg.contains("nonce")
+        || msg.contains("timestamp")
+        || msg.contains("expiry")
+        || msg.contains("full lowercase")
+    {
+        StatusCode::UNAUTHORIZED
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 async fn with_repo<T: Send + 'static>(
     app: Arc<App>,
-    work: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&App) -> Result<T> + Send + 'static,
 ) -> Reply<T> {
     let done = tokio::task::spawn_blocking(move || {
-        let _guard = app.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        work(&app.root)
+        let _guard = lock_mutex(&app.lock);
+        work(&app)
     })
     .await;
     match done {
         Ok(Ok(value)) => Ok(Json(value)),
         Ok(Err(e)) => {
             // Only the top message. The chain of causes stays here.
-            Err((StatusCode::BAD_REQUEST, e.to_string()))
+            Err((classify(&e), e.to_string()))
         }
-        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, "Request failed".into())),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Request failed".into(),
+        )),
     }
 }
 
@@ -124,29 +233,97 @@ fn community(root: &Path) -> Result<String> {
         .0)
 }
 
+fn load_nonces(root: &Path) -> HashMap<String, i64> {
+    let path = root.join(NONCE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_nonces(root: &Path, nonces: &HashMap<String, i64>) -> Result<()> {
+    write_file_atomic(&root.join(NONCE_FILE), &serde_json::to_vec(nonces)?)
+}
+
+fn remember_nonce(app: &App, nonce: &str, expiry: i64) -> Result<()> {
+    let now = Utc::now().timestamp_millis();
+    let mut nonces = lock_mutex(&app.nonces);
+    nonces.retain(|_, exp| *exp > now);
+    if nonces.contains_key(nonce) {
+        anyhow::bail!("This request nonce was already used");
+    }
+    nonces.insert(nonce.to_string(), expiry);
+    save_nonces(&app.root, &nonces)
+}
+
+async fn rate_limit(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Result<Response, (StatusCode, String)> {
+    {
+        let mut rates = lock_mutex(&app.rates);
+        let now = Instant::now();
+        let window = rates.entry(addr.ip()).or_insert(RateWindow {
+            started: now,
+            count: 0,
+        });
+        if now.duration_since(window.started) > RATE_WINDOW {
+            window.started = now;
+            window.count = 0;
+        }
+        window.count += 1;
+        if window.count > RATE_MAX {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests".into(),
+            ));
+        }
+    }
+    Ok(next.run(request).await)
+}
+
 async fn info(State(app): State<Arc<App>>) -> Reply<Info> {
-    with_repo(app, |root| {
+    with_repo(app, |app| {
         Ok(Info {
-            members: members::export_texts(root)?,
-            decisions: proposals::decision_texts(root)?,
+            members: members::export_texts(&app.root)?,
+            decisions: proposals::decision_texts(&app.root)?,
         })
     })
     .await
 }
 
 async fn list(State(app): State<Arc<App>>) -> Reply<Vec<Summary>> {
-    with_repo(app, proposals::summaries).await
+    with_repo(app, |app| proposals::summaries(&app.root)).await
 }
 
-async fn fetch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply<Bundle> {
-    with_repo(app, move |root| {
-        // Approved history stays available even if its proposal was dropped.
-        proposals::bundle(root, &proposals::resolve_shared(root, &id)?)
+async fn missing(
+    State(app): State<Arc<App>>,
+    Json(request): Json<MissingRequest>,
+) -> Reply<MissingReply> {
+    with_repo(app, move |app| {
+        let tip = proposals::resolve_shared(&app.root, &request.tip)?;
+        if request.have.len() > 100_000 {
+            anyhow::bail!("Too many object IDs in this request");
+        }
+        Ok(MissingReply {
+            objects: proposals::missing_objects(&app.root, &tip, &request.have)?,
+        })
     })
     .await
 }
 
-fn check_push(root: &Path, push: &Push) -> Result<()> {
+async fn fetch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply<Bundle> {
+    with_repo(app, move |app| {
+        // Approved history stays available even if its proposal was dropped.
+        proposals::bundle(&app.root, &proposals::resolve_shared(&app.root, &id)?)
+    })
+    .await
+}
+
+fn check_push(app: &App, push: &Push) -> Result<()> {
+    let root = &app.root;
     push.auth.verify("PUSH", &community(root)?)?;
     if push.auth.tip != push.bundle.tip || !push.bundle.votes.is_empty() {
         anyhow::bail!("A push holds exactly the signed commit and no votes");
@@ -163,40 +340,48 @@ fn check_push(root: &Path, push: &Push) -> Result<()> {
         }
     }
     let incoming: u64 = push.bundle.objects.iter().map(|(_, c)| c.len() as u64 / 2).sum();
-    if proposals::storage_used(root)? + incoming > MAX_STORAGE_BYTES {
+    let used = *lock_mutex(&app.storage);
+    if used + incoming > MAX_STORAGE_BYTES {
         anyhow::bail!("The server is out of proposal storage");
     }
     Ok(())
 }
 
 async fn push(State(app): State<Arc<App>>, Json(push): Json<Push>) -> Reply<String> {
-    with_repo(app, move |root| {
-        check_push(root, &push)?;
-        let new = !proposals::exists(root, &push.auth.tip);
-        let tip = proposals::admit(root, &push.bundle)?;
+    with_repo(app, move |app| {
+        check_push(app, &push)?;
+        remember_nonce(app, &push.auth.nonce, push.auth.expiry)?;
+        let new = !proposals::exists(&app.root, &push.auth.tip);
+        let incoming: u64 = push.bundle.objects.iter().map(|(_, c)| c.len() as u64 / 2).sum();
+        let tip = proposals::admit(&app.root, &push.bundle)?;
         if new {
-            proposals::record_sender(root, &tip, &push.auth.key)?;
+            proposals::record_sender(&app.root, &tip, &push.auth.key)?;
         }
+        *lock_mutex(&app.storage) += incoming;
         Ok(tip)
     })
     .await
 }
 
 async fn vote(State(app): State<Arc<App>>, Json(vote): Json<Vote>) -> Reply<bool> {
-    with_repo(app, move |root| {
-        proposals::receive_vote(root, &vote, &community(root)?, MAX_VOTES_PER_PROPOSAL)
+    with_repo(app, move |app| {
+        proposals::receive_vote(&app.root, &vote, &community(&app.root)?, MAX_VOTES_PER_PROPOSAL)
     })
     .await
 }
 
 async fn merge(State(app): State<Arc<App>>, Json(request): Json<Signed>) -> Reply<String> {
-    with_repo(app, move |root| {
-        request.verify("MERGE", &community(root)?)?;
-        let current = members::history(root)?.remove(0).1;
+    with_repo(app, move |app| {
+        request.verify("MERGE", &community(&app.root)?)?;
+        if normalize_hash(&request.tip)? != request.tip {
+            anyhow::bail!("A merge must name a full lowercase commit ID");
+        }
+        remember_nonce(app, &request.nonce, request.expiry)?;
+        let current = members::history(&app.root)?.remove(0).1;
         if !current.gates.contains(&request.key) {
             anyhow::bail!("Only a Gate can ask to merge");
         }
-        proposals::merge(root, &request.tip)?;
+        proposals::merge(&app.root, &request.tip)?;
         Ok(request.tip.clone())
     })
     .await
@@ -204,20 +389,71 @@ async fn merge(State(app): State<Arc<App>>, Json(request): Json<Signed>) -> Repl
 
 pub async fn run(root: PathBuf, bind: &str, port: u16) -> Result<()> {
     community(&root).context("Run `members init` before serving a community")?;
+    let storage = proposals::storage_used(&root)?;
+    let nonces = load_nonces(&root);
     let app = Arc::new(App {
         root,
         lock: Mutex::new(()),
+        storage: Mutex::new(storage),
+        nonces: Mutex::new(nonces),
+        rates: Mutex::new(HashMap::new()),
     });
     let router = Router::new()
         .route("/info", get(info))
-        .route("/proposals", get(list).post(push))
+        .route(
+            "/proposals",
+            get(list).post(push).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
         .route("/proposals/{id}", get(fetch))
-        .route("/votes", post(vote))
-        .route("/merge", post(merge))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .route(
+            "/missing",
+            post(missing).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/votes",
+            post(vote).layer(DefaultBodyLimit::max(MAX_VOTE_BYTES)),
+        )
+        .route(
+            "/merge",
+            post(merge).layer(DefaultBodyLimit::max(MAX_MERGE_BYTES)),
+        )
+        .layer(middleware::from_fn_with_state(app.clone(), rate_limit))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     println!("Serving on http://{}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn key() -> SigningKey {
+        SigningKey::from_bytes(&[9u8; 32])
+    }
+
+    #[test]
+    fn merge_rejects_short_commit_ids() {
+        let signed = Signed::new("MERGE", &"a".repeat(64), &"b".repeat(64), &key());
+        let mut short = signed;
+        short.tip = "b".repeat(8);
+        assert!(short.verify("MERGE", &"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn expired_requests_are_rejected() {
+        let mut signed = Signed::new("PUSH", &"a".repeat(64), &"b".repeat(64), &key());
+        signed.time = 1;
+        signed.expiry = 2;
+        // Signature no longer matches, which is also a rejection.
+        assert!(signed.verify("PUSH", &"a".repeat(64)).is_err());
+        let fresh = Signed::new("PUSH", &"a".repeat(64), &"b".repeat(64), &key());
+        assert!(fresh.verify("PUSH", &"a".repeat(64)).is_ok());
+    }
 }

@@ -3,15 +3,20 @@ mod config;
 mod diff;
 mod display;
 mod fsutil;
+mod gitimport;
 mod identity;
+mod ignore;
+mod linemerge;
 mod log;
 mod members;
+mod merge;
 mod objects;
 mod output;
 mod proposals;
 mod remote;
 mod server;
 mod repo;
+mod secrets;
 mod status;
 
 use clap::{Parser, Subcommand};
@@ -53,8 +58,17 @@ enum Commands {
     Init,
     /// Read or set user.name and user.email for this repository
     Config {
-        key: String,
+        key: Option<String>,
         value: Option<String>,
+        /// List settings
+        #[arg(long)]
+        list: bool,
+        /// Remove a setting
+        #[arg(long)]
+        unset: bool,
+        /// Use the global config instead of this repository
+        #[arg(long)]
+        global: bool,
     },
     /// Print any object in readable form
     Cat {
@@ -93,6 +107,40 @@ enum Commands {
     /// List branches or create a new branch at HEAD
     Branch {
         name: Option<String>,
+        /// Delete a merged branch
+        #[arg(short = 'd', long = "delete")]
+        delete: bool,
+        /// Delete a branch even if it is not merged
+        #[arg(short = 'D')]
+        force_delete: bool,
+        /// Rename a branch: `-m [old] new`
+        #[arg(short = 'm', long = "move")]
+        rename: bool,
+        /// Second name for `-m old new`
+        new_name: Option<String>,
+    },
+    /// Import history from a Git repository, one way
+    ImportGit {
+        /// Git repository to read. Defaults to the current directory.
+        path: Option<PathBuf>,
+    },
+    /// Upgrade this repository to the current on-disk format
+    Migrate,
+    /// Manage named community servers
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+    /// Merge another line of history into the current branch
+    Merge {
+        /// A branch or commit
+        target: Option<String>,
+        /// Merge the community's approved main instead
+        #[arg(long)]
+        approved: bool,
+        /// Give up on a merge that has conflicts
+        #[arg(long, conflicts_with_all = ["target", "approved"])]
+        abort: bool,
     },
     /// Switch to an existing branch or commit (detached HEAD)
     Checkout {
@@ -102,6 +150,9 @@ enum Commands {
         /// Show a one-line summary per commit
         #[arg(short = '1', long = "oneline")]
         oneline: bool,
+        /// Follow only the first parent of merges
+        #[arg(long)]
+        first_parent: bool,
     },
     /// Verify a commit's signature, tree hash, and referenced blobs
     Verify {
@@ -130,9 +181,22 @@ enum Commands {
         /// Accept a new root, after a fork
         #[arg(long)]
         trust: Option<String>,
+        /// Named remote. Defaults to origin.
+        #[arg(long, default_value = "origin")]
+        remote: String,
     },
     /// Send a branch to the community as a proposal
     Push { branch: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// Record a community server URL
+    Add { name: String, url: String },
+    /// List named remotes
+    List,
+    /// Forget a named remote
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -289,7 +353,13 @@ fn supports_format(command: &Commands) -> bool {
         | Commands::Log { .. }
         | Commands::Diff { .. }
         | Commands::Verify { .. } => true,
-        Commands::Branch { name } => name.is_none(),
+        Commands::Branch {
+            name,
+            delete,
+            force_delete,
+            rename,
+            ..
+        } => name.is_none() && !delete && !force_delete && !rename,
         Commands::Members { command } => matches!(command, MembersCommand::Show),
         Commands::Proposal { command } => matches!(
             command,
@@ -363,7 +433,34 @@ async fn main() -> Result<()> {
         Commands::Add { paths } => cmd_add(paths),
         Commands::Members { command } => cmd_members(command, format),
         Commands::Proposal { command } => cmd_proposal(command, format).await,
-        Commands::Config { key, value } => config::command(&find_repo_root()?, &key, value),
+        Commands::Config {
+            key,
+            value,
+            list,
+            unset,
+            global,
+        } => {
+            let root = if global {
+                None
+            } else {
+                Some(find_repo_root()?)
+            };
+            config::command(root.as_deref(), key.as_deref(), value, list, unset, global)
+        }
+        Commands::ImportGit { path } => {
+            let root = find_repo_root()?;
+            let git_repo = path.unwrap_or_else(|| PathBuf::from("."));
+            gitimport::import(&root, &git_repo)
+        }
+        Commands::Migrate => repo::migrate(),
+        Commands::Remote { command } => {
+            let root = find_repo_root()?;
+            match command {
+                RemoteCommand::Add { name, url } => remote::add_remote(&root, &name, &url),
+                RemoteCommand::List => remote::list_remotes(&root),
+                RemoteCommand::Remove { name } => remote::remove_remote(&root, &name),
+            }
+        }
         Commands::Cat { id } => cmd_cat(&find_repo_root()?, &id),
         Commands::Commit { message } => cmd_commit(message),
         Commands::Reset { paths } => {
@@ -374,17 +471,45 @@ async fn main() -> Result<()> {
             let root = find_repo_root()?;
             cmd_restore_in_repo(&root, paths)
         }
-        Commands::Branch { name } => {
+        Commands::Merge { abort: true, .. } => merge::abort(&find_repo_root()?),
+        Commands::Merge {
+            target, approved, ..
+        } => merge::run(&find_repo_root()?, target, approved),
+        Commands::Branch {
+            name,
+            delete,
+            force_delete,
+            rename,
+            new_name,
+        } => {
             let root = find_repo_root()?;
-            cmd_branch_in_repo(&root, name, format)
+            if delete || force_delete {
+                let name = name.context("Name the branch to delete")?;
+                crate::commands::branch::cmd_branch_delete(&root, &name, force_delete)
+            } else if rename {
+                match (name, new_name) {
+                    (Some(new), None) => {
+                        crate::commands::branch::cmd_branch_rename(&root, None, &new)
+                    }
+                    (Some(old), Some(new)) => {
+                        crate::commands::branch::cmd_branch_rename(&root, Some(&old), &new)
+                    }
+                    _ => anyhow::bail!("Use `branch -m [old] new`"),
+                }
+            } else {
+                cmd_branch_in_repo(&root, name, format)
+            }
         }
         Commands::Checkout { target } => {
             let root = find_repo_root()?;
             cmd_checkout_in_repo(&root, &target)
         }
-        Commands::Log { oneline } => {
+        Commands::Log {
+            oneline,
+            first_parent,
+        } => {
             let root = find_repo_root()?;
-            let entries = log::get_log(&root)?;
+            let entries = log::get_log(&root, first_parent)?;
             match format {
                 Format::Json => log::print_log_json(&entries)?,
                 Format::Markdown => log::print_log_markdown(&entries),
@@ -495,7 +620,9 @@ async fn main() -> Result<()> {
         }
         Commands::Serve { port, bind } => server::run(find_repo_root()?, &bind, port).await,
         Commands::Clone { url, dir, trust } => remote::clone(&url, &dir, trust).await,
-        Commands::Pull { trust } => remote::pull(&find_repo_root()?, trust).await,
+        Commands::Pull { trust, remote } => {
+            remote::pull_from(&find_repo_root()?, &remote, trust).await
+        }
         Commands::Push { branch } => remote::push(&find_repo_root()?, branch).await,
         Commands::Whoami => {
             let id = identity::get_or_create_identity(&find_repo_root()?)?;

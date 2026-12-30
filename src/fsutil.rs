@@ -65,18 +65,28 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub(crate) fn clean_path(path: PathBuf) -> PathBuf {
     let path_str = path.to_string_lossy();
-    if path_str.starts_with(r"\\?\") {
-        PathBuf::from(&path_str[4..])
+    if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
     } else {
         path
     }
 }
 
+/// True if any component is VCS metadata. Case-insensitive for Windows and macOS.
+pub fn is_protected_path(rel: &str) -> bool {
+    rel.split(['/', '\\'])
+        .any(|c| c.eq_ignore_ascii_case(".protovcs") || c.eq_ignore_ascii_case(".git"))
+}
+
 /// Validate a repository-relative path stored in a tree/index.
-/// Rejects absolute paths, parent traversal (`..`), `.`, backslashes, NUL bytes, and `.protovcs`.
+/// Rejects absolute paths, parent traversal (`..`), `.`, backslashes, NUL bytes,
+/// and `.protovcs` / `.git` at any depth.
 pub(crate) fn validate_rel_path(rel: &str) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
         anyhow::bail!("Invalid repository path: {:?}", rel);
+    }
+    if is_protected_path(rel) {
+        anyhow::bail!("Path inside VCS metadata is not allowed: {:?}", rel);
     }
 
     let p = Path::new(rel);
@@ -85,14 +95,9 @@ pub(crate) fn validate_rel_path(rel: &str) -> Result<PathBuf> {
     }
 
     let mut clean = PathBuf::new();
-    let mut first = true;
     for comp in p.components() {
         match comp {
             Component::Normal(part) => {
-                if first && part == ".protovcs" {
-                    anyhow::bail!("Path inside .protovcs is not allowed: {:?}", rel);
-                }
-                first = false;
                 clean.push(part);
             }
             _ => anyhow::bail!("Unsafe path component in repository path: {:?}", rel),

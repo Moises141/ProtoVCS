@@ -211,6 +211,8 @@ fn clone_push_vote_merge_and_pull() {
     other.run_ok(&["pull"]);
     assert_eq!(other.read("b.txt"), b"feature");
     assert!(other.run_ok(&["proposal", "verify"]).contains("2 approved"));
+    other.run_ok(&["pull"]);
+    other.run_ok(&["remote", "list"]);
 }
 
 #[test]
@@ -262,4 +264,47 @@ fn pull_keeps_local_commits_and_follows_a_fork_only_when_trusted() {
     assert!(dev.run_err(&["pull"]).contains("trusted root"));
     dev.run_ok(&["pull", "--trust", &new_root]);
     assert_eq!(tip_of(&dev), local);
+}
+
+fn http_post(url: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let addr = url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write");
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).expect("read");
+    buf
+}
+
+#[test]
+fn malformed_vote_payloads_are_rejected() {
+    let (host, _) = community("bad-vote");
+    let server = serve(&host);
+    let reply = http_post(&server.url, "/votes", "{not json");
+    assert!(
+        reply.contains("400") || reply.contains("422") || reply.contains("415"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn concurrent_votes_from_two_clones_are_recorded() {
+    let (host, root_id) = community("concurrent-votes");
+    let server = serve(&host);
+    let a = clone("vote-a", &server.url, &root_id);
+    let b = clone("vote-b", &server.url, &root_id);
+    commit_file(&a, "c.txt", "feature");
+    a.run_ok(&["push"]);
+    let tip = tip_of(&a);
+    a.run_ok(&["proposal", "fetch", &tip]);
+    a.run_ok(&["proposal", "vote", &tip, "--remote", "--comment", "from a"]);
+    b.run_ok(&["proposal", "fetch", &tip]);
+    b.run_ok(&["proposal", "vote", &tip, "--remote", "--comment", "from b"]);
+    let shown = host.run_ok(&["proposal", "show", &tip]);
+    assert!(shown.contains("from a") && shown.contains("from b"), "{shown}");
 }
