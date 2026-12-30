@@ -1,9 +1,10 @@
 name: Release
 
-# Pushing a tag such as v0.1.0-beta.1 publishes a pre-release.
+# Pushing a pre-release tag such as v0.1.0-beta.1 publishes a pre-release.
+# Official versions such as v1.0.0 are published by the Official Release workflow.
 on:
   push:
-    tags: ['v*']
+    tags: ['v*-*']
 
 jobs:
   build:

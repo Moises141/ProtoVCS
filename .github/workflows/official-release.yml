@@ -1,0 +1,109 @@
+name: Official Release
+
+# Builds the Linux and Windows binaries, tags the commit on main, and publishes
+# a full GitHub release. Pre-release tags stay on the Release workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Official version, for example 1.0.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-official-release-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-official-release-
+
+      - run: cargo test
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release
+
+      - name: Build static binary (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          cargo build --release --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/proto | grep -E "statically linked|static-pie"
+          bash scripts/https-check.sh target/x86_64-unknown-linux-musl/release/proto
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf proto-linux-x86_64.tar.gz -C target/x86_64-unknown-linux-musl/release proto
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/release/proto.exe -DestinationPath proto-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-${{ runner.os }}
+          path: |
+            proto-*.tar.gz
+            proto-*.zip
+
+  publish:
+    name: Tag and publish
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Tag and publish official release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Official versions look like 1.0.0, not a pre-release suffix."
+            exit 1
+          fi
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists."
+            exit 1
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            tag -a "$tag" -m "ProtoVCS ${tag}"
+          git push origin "$tag"
+          cd dist
+          sha256sum proto-* > SHA256SUMS
+          gh release create "$tag" proto-* SHA256SUMS \
+            --verify-tag --latest --title "ProtoVCS ${tag}" --notes-file ../CHANGELOG.md
