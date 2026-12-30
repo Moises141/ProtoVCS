@@ -69,4 +69,5 @@ jobs:
     container: rust:slim
     steps:
       - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
       - run: cargo test
