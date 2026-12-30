@@ -7,11 +7,12 @@ use crate::objects::normalize_hash;
 use crate::proposals::{self, Bundle, Vote};
 use anyhow::{Context, Result};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as UrlPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_server::tls_rustls::RustlsConfig;
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 
 /// Keys are free to create, so the total limits matter more than the per-key one.
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-const MAX_VOTE_BYTES: usize = 16 * 1024;
-const MAX_MERGE_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_VOTE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_MERGE_BYTES: usize = 4 * 1024;
 const MAX_OPEN_PER_KEY: usize = 5;
 const MAX_OPEN_TOTAL: usize = 100;
 const MAX_STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -171,6 +172,32 @@ struct App {
     storage: Mutex<u64>,
     nonces: Mutex<HashMap<String, i64>>,
     rates: Mutex<HashMap<IpAddr, RateWindow>>,
+    trusted_proxies: Vec<IpAddr>,
+}
+
+/// How `serve` is exposed to the network.
+pub struct Options {
+    /// Certificate chain and private key. `None` serves plain HTTP.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    pub allow_http: bool,
+    pub trusted_proxies: Vec<IpAddr>,
+}
+
+/// The address to rate-limit. `X-Forwarded-For` is only believed from a trusted
+/// proxy, and only its last entry, which that proxy added itself.
+fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
+    let peer = peer.to_canonical();
+    if !trusted.iter().any(|t| t.to_canonical() == peer) {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|last| last.trim().parse::<IpAddr>().ok())
+        .map_or(peer, |ip| ip.to_canonical())
 }
 
 type Reply<T> = Result<Json<T>, (StatusCode, String)>;
@@ -263,9 +290,10 @@ async fn rate_limit(
     next: Next,
 ) -> Result<Response, (StatusCode, String)> {
     {
+        let ip = client_ip(addr.ip(), request.headers(), &app.trusted_proxies);
         let mut rates = lock_mutex(&app.rates);
         let now = Instant::now();
-        let window = rates.entry(addr.ip()).or_insert(RateWindow {
+        let window = rates.entry(ip).or_insert(RateWindow {
             started: now,
             count: 0,
         });
@@ -387,7 +415,7 @@ async fn merge(State(app): State<Arc<App>>, Json(request): Json<Signed>) -> Repl
     .await
 }
 
-pub async fn run(root: PathBuf, bind: &str, port: u16) -> Result<()> {
+pub async fn run(root: PathBuf, bind: &str, port: u16, options: Options) -> Result<()> {
     community(&root).context("Run `members init` before serving a community")?;
     let storage = proposals::storage_used(&root)?;
     let nonces = load_nonces(&root);
@@ -397,6 +425,7 @@ pub async fn run(root: PathBuf, bind: &str, port: u16) -> Result<()> {
         storage: Mutex::new(storage),
         nonces: Mutex::new(nonces),
         rates: Mutex::new(HashMap::new()),
+        trusted_proxies: options.trusted_proxies,
     });
     let router = Router::new()
         .route("/info", get(info))
@@ -419,13 +448,41 @@ pub async fn run(root: PathBuf, bind: &str, port: u16) -> Result<()> {
         )
         .layer(middleware::from_fn_with_state(app.clone(), rate_limit))
         .with_state(app);
+    // Load the certificate before listening, so a bad one stops startup.
+    let tls = match options.tls {
+        Some((cert, key)) => Some(
+            RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Could not load TLS certificate {} and key {}",
+                        cert.display(),
+                        key.display()
+                    )
+                })?,
+        ),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    println!("Serving on http://{}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let address = listener.local_addr()?;
+    if tls.is_none() && !address.ip().to_canonical().is_loopback() && !options.allow_http {
+        anyhow::bail!(
+            "Refusing plain HTTP on {address}. Use --tls-cert and --tls-key, or pass --allow-http if a proxy or private network protects it"
+        );
+    }
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    match tls {
+        Some(config) => {
+            println!("Serving on https://{address}");
+            axum_server::from_tcp_rustls(listener.into_std()?, config)?
+                .serve(service)
+                .await?;
+        }
+        None => {
+            println!("Serving on http://{address}");
+            axum::serve(listener, service).await?;
+        }
+    }
     Ok(())
 }
 
@@ -433,6 +490,20 @@ pub async fn run(root: PathBuf, bind: &str, port: u16) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_addresses_are_believed_only_from_a_trusted_proxy() -> Result<()> {
+        let proxy: IpAddr = "10.0.0.1".parse()?;
+        let stranger: IpAddr = "10.0.0.2".parse()?;
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse()?);
+        let trusted = [proxy];
+        assert_eq!(client_ip(stranger, &headers, &trusted), stranger);
+        assert_eq!(client_ip(proxy, &headers, &trusted).to_string(), "2.2.2.2");
+        headers.append("x-forwarded-for", "junk".parse()?);
+        assert_eq!(client_ip(proxy, &headers, &trusted), proxy);
+        Ok(())
+    }
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[9u8; 32])

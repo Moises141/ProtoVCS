@@ -105,9 +105,14 @@ impl Drop for Server {
 }
 
 fn serve(repo: &TempRepo) -> Server {
+    serve_with(repo, &[])
+}
+
+fn serve_with(repo: &TempRepo, extra: &[&str]) -> Server {
     use std::io::{BufRead, BufReader};
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_proto"))
         .args(["serve", "0"])
+        .args(extra)
         .current_dir(repo.path())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -307,4 +312,163 @@ fn concurrent_votes_from_two_clones_are_recorded() {
     b.run_ok(&["proposal", "vote", &tip, "--remote", "--comment", "from b"]);
     let shown = host.run_ok(&["proposal", "show", &tip]);
     assert!(shown.contains("from a") && shown.contains("from b"), "{shown}");
+}
+
+#[test]
+fn plain_http_on_a_public_address_needs_permission() {
+    let (host, _) = community("allow-http");
+    let err = host.run_err(&["serve", "0", "--bind", "0.0.0.0"]);
+    assert!(err.contains("--allow-http"), "{err}");
+    let _server = serve_with(&host, &["--bind", "0.0.0.0", "--allow-http"]);
+}
+
+#[test]
+fn bad_tls_settings_stop_startup() {
+    let (host, _) = community("bad-tls");
+    host.run_err(&["serve", "0", "--tls-cert", "a.pem"]);
+    host.run_err(&["serve", "0", "--tls-key", "a.pem"]);
+    let err = host.run_err(&["serve", "0", "--tls-cert", "a.pem", "--tls-key", "b.pem"]);
+    assert!(err.contains("Could not load TLS certificate"), "{err}");
+}
+
+// Only here can the client be told to trust a test CA, through SSL_CERT_FILE.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod https {
+    use super::*;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use std::sync::Arc;
+
+    /// Write a test CA and a `localhost` certificate it signed into `dir`.
+    fn certificates(dir: &TempRepo) -> (rcgen::Certificate, rcgen::Certificate, rcgen::KeyPair) {
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let mut params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key).expect("ca");
+        let issuer = rcgen::Issuer::new(params, ca_key);
+        let key = rcgen::KeyPair::generate().expect("key");
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("params")
+            .signed_by(&key, &issuer)
+            .expect("leaf");
+        dir.write("ca.pem", ca.pem().as_bytes());
+        dir.write("leaf.pem", leaf.pem().as_bytes());
+        dir.write("leaf.key", key.serialize_pem().as_bytes());
+        (ca, leaf, key)
+    }
+
+    fn client(dir: &TempRepo, ca: &str, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .env("SSL_CERT_FILE", ca)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .args(args)
+            .output()
+            .expect("run client")
+    }
+
+    fn ok(out: Output) {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn https_clone_push_vote_and_merge() {
+        let (host, root_id) = community("tls-host");
+        let certs = TempRepo::new("tls-certs");
+        certificates(&certs);
+        let path = |name: &str| certs.path().join(name).display().to_string();
+        let server = serve_with(&host, &["--tls-cert", &path("leaf.pem"), "--tls-key", &path("leaf.key")]);
+        assert!(server.url.starts_with("https://"), "{}", server.url);
+        let url = server.url.replace("127.0.0.1", "localhost");
+        let ca = path("ca.pem");
+
+        // A client that stalls in the handshake must not block the others.
+        let address = server.url.trim_start_matches("https://");
+        let _stalled = std::net::TcpStream::connect(address).expect("connect");
+
+        let dev = TempRepo::new("tls-dev");
+        ok(client(&dev, &ca, &["clone", &url, ".", "--trust", &root_id]));
+        dev.run_ok(&["config", "user.name", "Dev"]);
+        dev.run_ok(&["config", "user.email", "dev@example.com"]);
+        std::fs::copy(
+            host.path().join(".protovcs/identity.key"),
+            dev.path().join(".protovcs/identity.key"),
+        )
+        .expect("copy key");
+        commit_file(&dev, "b.txt", "over tls");
+        let tip = tip_of(&dev);
+        ok(client(&dev, &ca, &["push"]));
+        ok(client(&dev, &ca, &["proposal", "fetch", &tip]));
+        ok(client(&dev, &ca, &["proposal", "vote", &tip, "--remote"]));
+        ok(client(&dev, &ca, &["proposal", "merge", &tip, "--remote"]));
+        assert_eq!(tip_of(&host), tip);
+
+        // Wrong name, then an authority the client does not know.
+        let other = TempRepo::new("tls-refused");
+        let by_ip = client(&other, &ca, &["clone", &server.url, "a", "--trust", &root_id]);
+        assert!(!by_ip.status.success());
+        let strange = TempRepo::new("tls-strange-ca");
+        certificates(&strange);
+        let wrong = strange.path().join("ca.pem").display().to_string();
+        let unknown = client(&other, &wrong, &["clone", &url, "b", "--trust", &root_id]);
+        assert!(!unknown.status.success());
+    }
+
+    const HYBRID: rustls::NamedGroup = rustls::NamedGroup::X25519MLKEM768;
+
+    #[test]
+    fn server_agrees_a_post_quantum_hybrid_key_exchange() {
+        let (host, _) = community("pq-server");
+        let certs = TempRepo::new("pq-server-certs");
+        let (ca, _, _) = certificates(&certs);
+        let path = |name: &str| certs.path().join(name).display().to_string();
+        let server = serve_with(&host, &["--tls-cert", &path("leaf.pem"), "--tls-key", &path("leaf.key")]);
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).expect("root");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").expect("name");
+        let mut tls = rustls::ClientConnection::new(Arc::new(config), name).expect("tls");
+        let mut socket = std::net::TcpStream::connect(server.url.trim_start_matches("https://"))
+            .expect("connect");
+        while tls.is_handshaking() {
+            tls.complete_io(&mut socket).expect("handshake");
+        }
+        let group = tls.negotiated_key_exchange_group().expect("group").name();
+        assert_eq!(group, HYBRID);
+    }
+
+    #[test]
+    fn client_agrees_a_post_quantum_hybrid_key_exchange() {
+        let certs = TempRepo::new("pq-client-certs");
+        let (_, leaf, key) = certificates(&certs);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key)
+            .expect("config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let accept = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).expect("tls");
+            while tls.is_handshaking() {
+                tls.complete_io(&mut socket).expect("handshake");
+            }
+            tls.negotiated_key_exchange_group().expect("group").name()
+        });
+        let dev = TempRepo::new("pq-client");
+        let ca = certs.path().join("ca.pem").display().to_string();
+        let url = format!("https://localhost:{port}");
+        // The fake server drops the connection, so the clone itself fails.
+        client(&dev, &ca, &["clone", &url, ".", "--trust", &"0".repeat(64)]);
+        assert_eq!(accept.join().expect("server"), HYBRID);
+    }
 }

@@ -179,7 +179,8 @@ pub fn import(proto: &Path, git_repo: &Path) -> Result<()> {
         let author = Person {
             name: clean_claim(&parsed.author_name, &name),
             email: clean_claim(&parsed.author_email, &email),
-            key: Some(key_hex.clone()),
+            // The Git author did not sign this, so no key is claimed for them.
+            key: None,
             time: parsed.author_time,
             offset: 0,
         };

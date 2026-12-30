@@ -1,3 +1,9 @@
+# Unreleased
+
+- `serve` can speak HTTPS with `--tls-cert` and `--tls-key`.
+- **Breaking:** plain HTTP on a non-loopback address now needs `--allow-http`.
+- `--trusted-proxy` rate-limits by the real client behind a reverse proxy.
+
 # ProtoVCS 0.1.0-beta.1
 
 First beta of version control where a community decides what reaches `main`.

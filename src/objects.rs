@@ -631,7 +631,7 @@ impl Commit {
         text
     }
 
-    fn signing_bytes(&self) -> Vec<u8> {
+    pub(crate) fn signing_bytes(&self) -> Vec<u8> {
         format!(
             "PROTOVCS:COMMIT:v2\0{}\n{}",
             self.headers(),
@@ -640,7 +640,7 @@ impl Commit {
         .into_bytes()
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         format!(
             "{}signature {}\n\n{}",
             self.headers(),
@@ -651,7 +651,7 @@ impl Commit {
     }
 
     /// Parse a commit, accepting only the exact form `encode` writes.
-    fn parse(content: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(content: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(content).context("commit is not UTF-8")?;
         let (headers, message) = text.split_once("\n\n").context("no message")?;
         let mut lines = headers.lines().peekable();

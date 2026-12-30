@@ -46,7 +46,7 @@ pub struct Vote {
 }
 
 impl Vote {
-    fn message(&self) -> Result<Vec<u8>> {
+    pub(crate) fn message(&self) -> Result<Vec<u8>> {
         let fields = (&self.tip, &self.root, self.approve, self.time, &self.voter, &self.comment);
         let mut message = b"PROTOVCS:PROPOSAL-VOTE:v1\0".to_vec();
         message.extend(serde_json::to_vec(&fields)?);
@@ -67,7 +67,7 @@ impl Vote {
         Ok(vote)
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         if normalize_hash(&self.tip)? != self.tip {
             bail!("A vote must name a lowercase commit ID");
         }
