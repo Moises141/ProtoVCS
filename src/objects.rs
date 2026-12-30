@@ -9,10 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::fsutil::unique_tmp_path;
 
 /// Limits recursion when reading trees.
 pub const MAX_TREE_DEPTH: usize = 256;
@@ -58,22 +55,68 @@ pub fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
         .join(&hash[2..]))
 }
 
+fn windows_reserved(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Reject branch names that could escape `refs/heads/` or confuse ref parsing.
+/// Hierarchical names such as `feature/foo` are allowed.
 pub fn validate_branch_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.contains("..")
-        || name.contains('/')
         || name.contains('\\')
         || name.starts_with('.')
         || name.starts_with('-')
-        || name.chars().any(|c| c.is_whitespace() || c == '\0')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.ends_with(".lock")
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || c == '\0'
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | ']' | '@' | '{' | '}')
+        })
     {
         bail!("Invalid branch name: '{}'", name);
+    }
+    for part in name.split('/') {
+        if part.is_empty()
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || windows_reserved(part)
+        {
+            bail!("Invalid branch name: '{}'", name);
+        }
     }
     Ok(())
 }
 
-fn branch_ref_path(root: &Path, branch: &str) -> Result<PathBuf> {
+pub fn branch_ref_path(root: &Path, branch: &str) -> Result<PathBuf> {
     validate_branch_name(branch)?;
     Ok(root.join(".protovcs/refs/heads").join(branch))
 }
@@ -226,12 +269,7 @@ pub fn write_object(root: &Path, kind: Kind, content: &[u8]) -> Result<String> {
     encoder.write_all(&frame(kind, content))?;
     let bytes = encoder.finish()?;
 
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = obj_dir.join(format!(".tmp-{}-{}-{}", std::process::id(), nanos, seq));
+    let tmp_path = unique_tmp_path(obj_dir, "object");
 
     let write_res = (|| -> io::Result<()> {
         let mut tmp_file = OpenOptions::new()
@@ -249,6 +287,66 @@ pub fn write_object(root: &Path, kind: Kind, content: &[u8]) -> Result<String> {
             return Err(err.into());
         }
         read_typed(root, &hash, kind)?;
+    }
+    Ok(hash)
+}
+
+/// Store a blob by streaming the file, without loading it all into memory.
+pub fn write_blob_from_path(root: &Path, src: &Path) -> Result<String> {
+    let len = fs::metadata(src)
+        .with_context(|| format!("Failed to read file for staging: {:?}", src))?
+        .len();
+    let header = format!("blob {}\0", len);
+    let mut hasher = Sha256::new();
+    hasher.update(header.as_bytes());
+
+    let tmp_dir = root.join(".protovcs/objects");
+    fs::create_dir_all(&tmp_dir)?;
+    let tmp_path = unique_tmp_path(&tmp_dir, "blob");
+    let write_res = (|| -> Result<()> {
+        let mut input = File::open(src)
+            .with_context(|| format!("Failed to read file for staging: {:?}", src))?;
+        let out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut encoder = ZlibEncoder::new(out, Compression::default());
+        encoder.write_all(header.as_bytes())?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            encoder.write_all(&buf[..n])?;
+        }
+        let out = encoder.finish()?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let hash = hex::encode(hasher.finalize());
+    let path = object_path(root, &hash)?;
+    if path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+        read_typed(root, &hash, Kind::Blob)?;
+        return Ok(hash);
+    }
+    let obj_dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("object path has no parent directory"))?;
+    fs::create_dir_all(obj_dir)?;
+    if let Err(err) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        if !path.exists() {
+            return Err(err.into());
+        }
+        read_typed(root, &hash, Kind::Blob)?;
     }
     Ok(hash)
 }
@@ -695,7 +793,7 @@ mod tests {
             "protovcs-objects-{}-{}-{}",
             label,
             std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            crate::fsutil::TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
         dir

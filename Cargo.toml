@@ -22,13 +22,14 @@ flate2 = "1"
 similar = "2"
 
 # Networking & Auth
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 axum = { version = "0.8.8", default-features = false, features = ["http1", "json", "tokio"] }
 # HTTPS keeps the default crypto library, which includes post-quantum key exchange.
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls", "system-proxy"] }
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 # FIX: Downgraded to 0.8.5 for compatibility
 rand = { version = "0.8.5", features = ["std"] }
+zeroize = "1"
 
 [lints.clippy]
 unwrap_used = "deny"

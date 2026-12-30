@@ -21,6 +21,7 @@ dependencies = [
  "similar",
  "tokio",
  "walkdir",
+ "zeroize",
 ]
 
 [[package]]

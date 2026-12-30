@@ -17,6 +17,6 @@ First beta of version control where a community decides what reaches `main`.
 - This is a beta. Formats may change without a way to upgrade, so keep another copy of your work.
 - It has not had an independent security review.
 - The server speaks plain HTTP. Put it behind a TLS proxy.
-- If `main` moves first, you must redo your changes on top of it. There is no `merge` of divergent work yet.
+- `merge` can combine divergent work, including different lines of one file. Overlapping edits still need a manual fix.
 - `pull` and `fetch` download the full history every time.
 - There is no import from Git yet.

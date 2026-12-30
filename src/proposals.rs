@@ -28,6 +28,10 @@ use std::path::{Path, PathBuf};
 
 const PROPOSALS: &str = ".protovcs/proposals";
 const DECISIONS: &str = ".protovcs/refs/decisions";
+/// Votes may lead the local clock by this much, to allow for skew.
+const MAX_VOTE_SKEW_MS: i64 = 5 * 60 * 1000;
+const MAX_COMMENT_BYTES: usize = 2000;
+const MAX_VOTES_IN_BUNDLE: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Vote {
@@ -67,6 +71,19 @@ impl Vote {
         if normalize_hash(&self.tip)? != self.tip {
             bail!("A vote must name a lowercase commit ID");
         }
+        if normalize_hash(&self.root)? != self.root {
+            bail!("A vote must name a lowercase community root");
+        }
+        if self.comment.len() > MAX_COMMENT_BYTES {
+            bail!("Comments are limited to 2000 bytes");
+        }
+        let now = Utc::now().timestamp_millis();
+        if self.time > now + MAX_VOTE_SKEW_MS {
+            bail!("Vote timestamp is too far in the future");
+        }
+        if self.time < 0 {
+            bail!("Vote timestamp is invalid");
+        }
         let key: [u8; 32] = hex::decode(&self.voter)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("A voter key must be 32 bytes"))?;
@@ -84,7 +101,7 @@ impl Vote {
 }
 
 /// Why `main` moved: the votes, and the member list that made them binding.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Decision {
     previous: Option<String>,
     tip: String,
@@ -134,13 +151,25 @@ fn list_ids(root: &Path) -> Result<Vec<String>> {
 
 fn load_votes(root: &Path, tip: &str) -> Result<BTreeMap<String, Vote>> {
     let mut votes = BTreeMap::new();
-    for entry in fs::read_dir(vote_dir(root, tip)?)? {
+    let dir = vote_dir(root, tip)?;
+    if !dir.exists() {
+        return Ok(votes);
+    }
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name().len() != 64 {
             continue;
         }
-        let vote: Vote = serde_json::from_slice(&fs::read(entry.path())?)?;
-        vote.verify()?;
+        // One unreadable vote must not hide the rest of the tally.
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(vote) = serde_json::from_slice::<Vote>(&bytes) else {
+            continue;
+        };
+        if vote.verify().is_err() {
+            continue;
+        }
         if vote.tip == tip {
             votes.insert(vote.voter.clone(), vote);
         }
@@ -152,13 +181,24 @@ fn load_votes(root: &Path, tip: &str) -> Result<BTreeMap<String, Vote>> {
 fn save_vote(root: &Path, vote: &Vote) -> Result<()> {
     vote.verify()?;
     let path = vote_dir(root, &vote.tip)?.join(&vote.voter);
-    if path.exists() {
-        let old: Vote = serde_json::from_slice(&fs::read(&path)?)?;
-        if old.time >= vote.time {
-            return Ok(());
-        }
+    if path.exists()
+        && let Ok(bytes) = fs::read(&path)
+        && let Ok(old) = serde_json::from_slice::<Vote>(&bytes)
+        && old.verify().is_ok()
+        && !vote_is_fresh_enough(&old, vote)
+    {
+        return Ok(());
     }
     write_file_atomic(&path, &serde_json::to_vec_pretty(vote)?)
+}
+
+fn vote_is_fresh_enough(old: &Vote, new: &Vote) -> bool {
+    let now = Utc::now().timestamp_millis();
+    // A stored far-future stamp must not lock out a real-clock update.
+    if old.time > now + MAX_VOTE_SKEW_MS {
+        return true;
+    }
+    new.time > old.time
 }
 
 fn read_decision(root: &Path, id: &str) -> Result<Decision> {
@@ -184,13 +224,32 @@ fn verified_decisions(root: &Path) -> Result<Vec<(String, String)>> {
 }
 
 fn verify_chain(root: &Path, head: Option<String>) -> Result<Vec<(String, String)>> {
+    verify_chain_from(root, head, &HashMap::new())
+}
+
+fn read_decision_from(
+    root: &Path,
+    pending: &HashMap<String, Decision>,
+    id: &str,
+) -> Result<Decision> {
+    if let Some(decision) = pending.get(id) {
+        return Ok(decision.clone());
+    }
+    read_decision(root, id)
+}
+
+fn verify_chain_from(
+    root: &Path,
+    head: Option<String>,
+    pending: &HashMap<String, Decision>,
+) -> Result<Vec<(String, String)>> {
     // Includes lists from before any fork, so older approvals stay checkable.
     let lists = members::lineage(root)?;
 
     let mut chain = Vec::new();
     let mut next = head;
     while let Some(id) = next {
-        let decision = read_decision(root, &id)?;
+        let decision = read_decision_from(root, pending, &id)?;
         next = decision.previous.clone();
         chain.push((id, decision));
     }
@@ -220,7 +279,10 @@ fn verify_chain(root: &Path, head: Option<String>) -> Result<Vec<(String, String
 
         let mut approvals = HashSet::new();
         for vote in &decision.votes {
-            vote.verify()?;
+            // A broken comment must not undo an otherwise valid approval.
+            if vote.verify().is_err() {
+                continue;
+            }
             if vote.approve
                 && vote.tip == decision.tip
                 && vote.root == list.root
@@ -270,6 +332,61 @@ fn closure(root: &Path, tip: &str) -> Result<BTreeMap<String, (Kind, Vec<u8>)>> 
         objects.insert(id, (kind, content));
     }
     Ok(objects)
+}
+
+/// Object IDs already stored in this repository.
+pub fn local_object_ids(root: &Path) -> Result<Vec<String>> {
+    let dir = root.join(".protovcs/objects");
+    let mut ids = Vec::new();
+    if !dir.exists() {
+        return Ok(ids);
+    }
+    for folder in fs::read_dir(&dir)? {
+        let folder = folder?;
+        if !folder.file_type()?.is_dir() {
+            continue;
+        }
+        let prefix = folder.file_name().to_string_lossy().into_owned();
+        if prefix.len() != 2 {
+            continue;
+        }
+        for entry in fs::read_dir(folder.path())? {
+            let entry = entry?;
+            let rest = entry.file_name().to_string_lossy().into_owned();
+            let id = format!("{prefix}{rest}");
+            if normalize_hash(&id).is_ok() {
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Objects reachable from `tip` that are not in `have`.
+pub fn missing_objects(root: &Path, tip: &str, have: &[String]) -> Result<Vec<(String, String)>> {
+    let have: HashSet<String> = have.iter().cloned().collect();
+    let mut out = Vec::new();
+    for (id, (kind, content)) in closure(root, tip)? {
+        if !have.contains(&id) {
+            out.push((kind.name().to_string(), hex::encode(content)));
+        }
+    }
+    Ok(out)
+}
+
+/// Write objects received from a peer. Each ID is recomputed from the bytes.
+pub fn store_received(root: &Path, objects: &[(String, String)]) -> Result<()> {
+    for (kind, content) in objects {
+        let kind = match kind.as_str() {
+            "blob" => Kind::Blob,
+            "tree" => Kind::Tree,
+            "commit" => Kind::Commit,
+            other => bail!("Cannot store a '{}' object from the server", other),
+        };
+        write_object(root, kind, &hex::decode(content)?)?;
+    }
+    Ok(())
 }
 
 /// Propose a local branch (or the current commit) in this repository.
@@ -363,30 +480,77 @@ impl Intake<'_> {
         Ok(object_path(self.root, id)?.exists())
     }
 
-    fn take(&mut self, id: &str, kind: Kind) -> Result<Vec<u8>> {
-        match self.incoming.remove(id) {
-            Some((found, content)) if found == kind => Ok(content),
-            _ => bail!("Missing or mistyped object {}", id),
+    fn incoming_bytes(&self, id: &str, kind: Kind) -> Result<&[u8]> {
+        match self.incoming.get(id) {
+            Some((found, content)) if *found == kind => Ok(content),
+            Some(_) => bail!("Missing or mistyped object {}", id),
+            None => bail!("Missing or mistyped object {}", id),
         }
     }
 
-    fn tree(&mut self, id: &str, depth: usize) -> Result<()> {
+    fn check_tree(&self, id: &str, depth: usize) -> Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            bail!("Tree is nested too deeply");
+        }
+        let content = if self.stored(id)? {
+            let (kind, content) = read_object(self.root, id)?;
+            if kind != Kind::Tree {
+                bail!("Object {} is not a tree", id);
+            }
+            content
+        } else {
+            self.incoming_bytes(id, Kind::Tree)?.to_vec()
+        };
+        for entry in parse_tree(&content)? {
+            if is_protected_path(&entry.name) {
+                bail!("A commit cannot hold '{}'", entry.name);
+            }
+            if entry.mode == "40000" {
+                self.check_tree(&entry.id, depth + 1)?;
+            } else if self.stored(&entry.id)? {
+                let (kind, _) = read_object(self.root, &entry.id)?;
+                if kind != Kind::Blob {
+                    bail!("Object {} is not a blob", entry.id);
+                }
+            } else {
+                let _ = self.incoming_bytes(&entry.id, Kind::Blob)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_history(&self, tip: &str) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![tip.to_string()];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let commit = if self.stored(&id)? {
+                read_verified_commit(self.root, &id)?
+            } else {
+                parse_commit(self.incoming_bytes(&id, Kind::Commit)?)?
+            };
+            self.check_tree(&commit.tree, 0)?;
+            stack.extend(commit.parents);
+        }
+        Ok(())
+    }
+
+    fn write_tree(&self, id: &str, depth: usize) -> Result<()> {
         if self.stored(id)? {
             return Ok(());
         }
         if depth > MAX_TREE_DEPTH {
             bail!("Tree is nested too deeply");
         }
-        let content = self.take(id, Kind::Tree)?;
+        let content = self.incoming_bytes(id, Kind::Tree)?.to_vec();
         for entry in parse_tree(&content)? {
-            if is_protected_path(&entry.name) {
-                bail!("A commit cannot hold '{}'", entry.name);
-            }
             if entry.mode == "40000" {
-                self.tree(&entry.id, depth + 1)?;
+                self.write_tree(&entry.id, depth + 1)?;
             } else if !self.stored(&entry.id)? {
-                let blob = self.take(&entry.id, Kind::Blob)?;
-                write_object(self.root, Kind::Blob, &blob)?;
+                let blob = self.incoming_bytes(&entry.id, Kind::Blob)?;
+                write_object(self.root, Kind::Blob, blob)?;
             }
         }
         write_object(self.root, Kind::Tree, &content)?;
@@ -394,15 +558,17 @@ impl Intake<'_> {
     }
 
     fn history(&mut self, tip: &str) -> Result<()> {
+        self.check_history(tip)?;
         // Depth first without recursion, so parents are written before children.
         let mut stack = vec![(tip.to_string(), None::<Vec<u8>>)];
+        let mut seen = HashSet::new();
         while let Some((id, ready)) = stack.pop() {
             if let Some(content) = ready {
                 write_object(self.root, Kind::Commit, &content)?;
-            } else if !self.stored(&id)? && self.incoming.contains_key(&id) {
-                let content = self.take(&id, Kind::Commit)?;
+            } else if seen.insert(id.clone()) && !self.stored(&id)? {
+                let content = self.incoming_bytes(&id, Kind::Commit)?.to_vec();
                 let commit = parse_commit(&content)?;
-                self.tree(&commit.tree, 0)?;
+                self.write_tree(&commit.tree, 0)?;
                 stack.push((id, Some(content)));
                 stack.extend(commit.parents.into_iter().map(|p| (p, None)));
             }
@@ -431,8 +597,20 @@ pub fn admit(root: &Path, bundle: &Bundle) -> Result<String> {
         read_verified_tree(root, &read_verified_commit(root, &id)?.tree)?;
     }
     closure(root, &tip)?;
+    if bundle.votes.len() > MAX_VOTES_IN_BUNDLE {
+        bail!("A proposal cannot carry more than {} votes", MAX_VOTES_IN_BUNDLE);
+    }
+    let community = members::history(root).ok().and_then(|h| h.last().map(|r| r.0.clone()));
     fs::create_dir_all(vote_dir(root, &tip)?)?;
     for vote in bundle.votes.iter().filter(|v| v.tip == tip) {
+        vote.verify()?;
+        // Votes from before a fork stay in old bundles; skip them here.
+        // A live vote sent to the server is still rejected in `receive_vote`.
+        if let Some(root_id) = &community
+            && vote.root != *root_id
+        {
+            continue;
+        }
         save_vote(root, vote)?;
     }
     Ok(tip)
@@ -530,7 +708,7 @@ pub fn receive_vote(root: &Path, vote: &Vote, community: &str, limit: usize) -> 
     if vote.root != community {
         bail!("This vote is for a different community");
     }
-    if vote.comment.len() > 2000 {
+    if vote.comment.len() > MAX_COMMENT_BYTES {
         bail!("Comments are limited to 2000 bytes");
     }
     if !exists(root, &vote.tip) {
@@ -564,15 +742,22 @@ pub fn latest_tip(texts: &[String]) -> Result<Option<String>> {
 
 /// Verify approval records from a server, then follow them with `main`.
 pub fn adopt_decisions(root: &Path, texts: &[String]) -> Result<()> {
+    let mut pending = HashMap::new();
     let mut head = None;
     for text in texts {
-        head = Some(write_object(root, Kind::Decision, text.as_bytes())?);
+        let decision: Decision = serde_json::from_str(text)?;
+        let id = object_id(Kind::Decision, text.as_bytes());
+        pending.insert(id.clone(), decision);
+        head = Some(id);
     }
-    let chain = verify_chain(root, head.clone())?;
-    if let Some(current) = decision_head(root)? {
-        if !chain.iter().any(|(id, _)| *id == current) {
-            bail!("The server's approvals are older than, or differ from, yours");
-        }
+    let chain = verify_chain_from(root, head.clone(), &pending)?;
+    for text in texts {
+        write_object(root, Kind::Decision, text.as_bytes())?;
+    }
+    if let Some(current) = decision_head(root)?
+        && !chain.iter().any(|(id, _)| *id == current)
+    {
+        bail!("The server's approvals are older than, or differ from, yours");
     }
     let (Some(head), Some((_, approved))) = (head, chain.first()) else {
         println!("Nothing has been approved yet.");
@@ -731,11 +916,11 @@ fn tree_of(root: &Path, commit: Option<&str>) -> Result<Tree> {
 pub fn diff(root: &Path, prefix: &str, format: Format) -> Result<()> {
     let tip = find_proposal(root, prefix)?;
     let main = main_tip(root)?;
-    if let Some(main) = &main {
-        if !ancestors(root, &tip)?.contains(main) {
-            // On stderr, so it does not corrupt structured output.
-            eprintln!("Note: not built on the current main, so it cannot be merged as it is.");
-        }
+    if let Some(main) = &main
+        && !ancestors(root, &tip)?.contains(main)
+    {
+        // On stderr, so it does not corrupt structured output.
+        eprintln!("Note: not built on the current main, so it cannot be merged as it is.");
     }
     let old = tree_of(root, main.as_deref())?;
     let new = tree_of(root, Some(&tip))?;

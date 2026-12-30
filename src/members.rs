@@ -4,7 +4,9 @@
 //! - `genesis`: signed by the Host, who is also the first Gate.
 //! - `change`: signed by more than half of the previous Gates. When exactly one
 //!   Gate is removed and at least two others remain, the removed Gate is not
-//!   counted. The Host cannot be removed.
+//!   counted, but the number of signatures must still be more than half of the
+//!   previous Gates. Adding and removing Gates in the same step is refused.
+//!   The Host cannot be removed.
 //! - `handover`: the Host passes the role on. Both the old and new Host sign.
 //! - `reset`: the emergency override. The Host alone replaces the Gates and
 //!   must give a reason.
@@ -14,7 +16,7 @@
 use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
 use crate::identity::get_or_create_identity;
-use crate::objects::{normalize_hash, read_object, write_object, Kind};
+use crate::objects::{normalize_hash, object_id, read_object, write_object, Kind};
 use crate::output::{self, Format};
 use serde::Serialize;
 use anyhow::{bail, Context, Result};
@@ -193,7 +195,10 @@ impl Record {
         if removed.len() == 1 && voters.len() >= 3 {
             voters.remove(removed[0].as_str());
         }
-        let needed = voters.len() / 2 + 1;
+        // Majority of whoever may vote, and never less than a majority of the
+        // previous Gates. Otherwise removing one Gate from 2k >= 4 could pass
+        // with exactly half of the old electorate.
+        let needed = (voters.len() / 2 + 1).max(previous.gates.len() / 2 + 1);
         (voters, needed)
     }
 
@@ -227,6 +232,11 @@ impl Record {
             Action::Change => {
                 if self.host != previous.host {
                     bail!("Changing the Host needs a handover");
+                }
+                let added = self.gates.difference(&previous.gates).next().is_some();
+                let removed = previous.gates.difference(&self.gates).next().is_some();
+                if added && removed {
+                    bail!("A change cannot add and remove Gates in the same step");
                 }
                 let (voters, needed) = self.electorate(previous);
                 let votes = signers.iter().filter(|k| voters.contains(*k)).count();
@@ -358,13 +368,78 @@ pub fn export(root: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn read_record_from(
+    root: &Path,
+    pending: &BTreeMap<String, Record>,
+    id: &str,
+) -> Result<Record> {
+    if let Some(record) = pending.get(id) {
+        return Ok(record.clone());
+    }
+    read_record(root, id)
+}
+
+/// Verify a chain using records that are not yet written, falling back to disk.
+fn history_from_pending(
+    root: &Path,
+    pending: &BTreeMap<String, Record>,
+    mut id: String,
+    trusted: Option<&str>,
+) -> Result<Vec<(String, Record)>> {
+    let mut records = Vec::new();
+    loop {
+        let record = read_record_from(root, pending, &id)?;
+        let previous = match (&record.previous, record.action) {
+            (Some(p), action) if action != Action::Fork => {
+                Some(read_record_from(root, pending, p)?)
+            }
+            _ => None,
+        };
+        record
+            .check(previous.as_ref())
+            .with_context(|| format!("Invalid member list {}", id))?;
+        let next = record.previous.clone();
+        let is_root = matches!(record.action, Action::Genesis | Action::Fork);
+        records.push((id.clone(), record));
+        if is_root {
+            if let Some(trusted) = trusted.filter(|t| *t != id) {
+                bail!("The member list does not start at the trusted root {}", trusted);
+            }
+            return Ok(records);
+        }
+        id = next.context("Member list history is broken")?;
+    }
+}
+
+fn lineage_from_pending(
+    root: &Path,
+    pending: &BTreeMap<String, Record>,
+    mut segment: Vec<(String, Record)>,
+) -> Result<()> {
+    loop {
+        let earlier = segment
+            .last()
+            .context("Empty member list history")?
+            .1
+            .previous
+            .clone();
+        let Some(id) = earlier else {
+            return Ok(());
+        };
+        segment = history_from_pending(root, pending, id, None)?;
+    }
+}
+
 /// Take in a history. The first time, `trust` must be the root ID, obtained
 /// from someone you trust rather than from the history itself.
 pub fn import_texts(root: &Path, texts: &[String], trust: Option<String>) -> Result<()> {
+    let mut pending = BTreeMap::new();
     let mut head = None;
     for text in texts {
-        Record::parse(text)?;
-        head = Some(write_object(root, Kind::Members, text.as_bytes())?);
+        let record = Record::parse(text)?;
+        let id = object_id(Kind::Members, text.as_bytes());
+        pending.insert(id.clone(), record);
+        head = Some(id);
     }
     let head = head.context("There is no member list")?;
 
@@ -375,14 +450,19 @@ pub fn import_texts(root: &Path, texts: &[String], trust: Option<String>) -> Res
             .clone()
             .context("First import: pass --trust <root ID>, confirmed with the Host")?,
     };
-    let records = history_from(root, head.clone(), Some(&trusted))?;
-    with_earlier(root, records.clone())?; // the history must be complete
+    let records = history_from_pending(root, &pending, head.clone(), Some(&trusted))?;
+    lineage_from_pending(root, &pending, records.clone())?; // the history must be complete
 
     // Under the same root, a list may only move forward.
-    if let Some(current) = read_ref(root, HEAD_FILE)? {
-        if pinned.as_ref() == Some(&trusted) && !records.iter().any(|(id, _)| *id == current) {
-            bail!("This is older than, or diverges from, your member list");
-        }
+    if let Some(current) = read_ref(root, HEAD_FILE)?
+        && pinned.as_ref() == Some(&trusted)
+        && !records.iter().any(|(id, _)| *id == current)
+    {
+        bail!("This is older than, or diverges from, your member list");
+    }
+
+    for text in texts {
+        write_object(root, Kind::Members, text.as_bytes())?;
     }
     write_file_atomic(&root.join(ROOT_FILE), trusted.as_bytes())?;
     write_file_atomic(&root.join(HEAD_FILE), head.as_bytes())
@@ -642,6 +722,28 @@ mod tests {
         let three = record(Action::Genesis, &[1, 2, 3], &[1]);
         assert!(record(Action::Change, &[1, 2], &[1, 2]).check(Some(&three)).is_ok());
         assert!(record(Action::Change, &[1, 2], &[1, 3]).check(Some(&three)).is_err());
+    }
+
+    #[test]
+    fn removing_one_gate_from_four_needs_more_than_half_of_the_previous_gates() {
+        let four = record(Action::Genesis, &[1, 2, 3, 4], &[1]);
+        assert!(
+            record(Action::Change, &[1, 2, 3], &[1, 2])
+                .check(Some(&four))
+                .is_err(),
+            "two of four is not a majority of the previous Gates"
+        );
+        assert!(record(Action::Change, &[1, 2, 3], &[1, 2, 3])
+            .check(Some(&four))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_change_cannot_add_and_remove_gates_together() {
+        let three = record(Action::Genesis, &[1, 2, 3], &[1]);
+        assert!(record(Action::Change, &[1, 2, 4], &[1, 2])
+            .check(Some(&three))
+            .is_err());
     }
 
     #[test]

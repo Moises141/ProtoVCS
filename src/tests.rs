@@ -73,6 +73,9 @@ fn validate_rel_path_rejects_traversal_and_metadata() {
     assert!(validate_rel_path("/etc/passwd").is_err());
     assert!(validate_rel_path("a/../b").is_err());
     assert!(validate_rel_path(".protovcs/HEAD").is_err());
+    assert!(validate_rel_path("foo/.protovcs/HEAD").is_err());
+    assert!(validate_rel_path(".git/config").is_err());
+    assert!(validate_rel_path("foo/.GIT/config").is_err());
     assert!(validate_rel_path("sub\\file.txt").is_err());
     assert!(validate_rel_path("sub/file.txt").is_ok());
 }

@@ -8,8 +8,6 @@ use crate::objects::Index;
 use crate::objects::Tree;
 use crate::objects::object_path;
 use crate::objects::read_blob;
-use crate::objects::write_object;
-use crate::objects::Kind;
 use crate::objects::read_verified_commit;
 use crate::objects::read_verified_tree;
 use crate::objects::resolve_head;
@@ -22,9 +20,7 @@ pub(crate) fn read_verified_blob(root: &Path, hash: &str) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn store_blob(root: &Path, src: &Path) -> Result<String> {
-    let bytes = fs::read(src)
-        .with_context(|| format!("Failed to read file for staging: {:?}", src))?;
-    write_object(root, Kind::Blob, &bytes)
+    crate::objects::write_blob_from_path(root, src)
 }
 
 /// Marks the on-disk format, so older repositories are refused clearly.
@@ -34,24 +30,53 @@ pub(crate) fn check_format(root: &Path) -> Result<()> {
     let found = fs::read_to_string(root.join(".protovcs/format")).unwrap_or_default();
     if found != FORMAT {
         anyhow::bail!(
-            "This repository uses a different format. Move .protovcs aside, run `init` \
-             again, and copy identity.key back to keep your identity."
+            "This repository uses a different format. Run `proto migrate` to upgrade it, \
+             or move .protovcs aside, run `init` again, and copy identity.key back."
         );
     }
     Ok(())
 }
 
-pub(crate) fn find_repo_root() -> Result<PathBuf> {
+fn find_repo_dir() -> Result<PathBuf> {
     let mut curr = std::env::current_dir()?;
     loop {
         if curr.join(".protovcs").is_dir() {
-            check_format(&curr)?;
             return Ok(clean_path(fs::canonicalize(&curr)?));
         }
         if !curr.pop() {
             anyhow::bail!("fatal: Not a protovcs repository (or any parent directory)");
         }
     }
+}
+
+pub(crate) fn find_repo_root() -> Result<PathBuf> {
+    let root = find_repo_dir()?;
+    check_format(&root)?;
+    Ok(root)
+}
+
+/// Upgrade an older on-disk format to the current one.
+pub(crate) fn migrate() -> Result<()> {
+    let root = find_repo_dir()?;
+    let path = root.join(".protovcs/format");
+    let found = fs::read_to_string(&path).unwrap_or_default();
+    if found == FORMAT {
+        println!("Already on format 2.");
+        return Ok(());
+    }
+    // Format 1 and unmarked repositories used the same object layout that
+    // format 2 named. If HEAD and objects are readable, record the new mark.
+    if (found.is_empty() || found == "1\n" || found == "1")
+        && root.join(".protovcs/HEAD").exists()
+    {
+        fs::write(&path, FORMAT)?;
+        println!("Migrated repository format to 2.");
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Cannot migrate format {:?}. Move .protovcs aside, run `init` again, and copy identity.key back.",
+        found.trim()
+    )
 }
 
 pub(crate) fn normalize_rel_path(root: &Path, input: &Path) -> Result<String> {

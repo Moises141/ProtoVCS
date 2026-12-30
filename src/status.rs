@@ -5,15 +5,12 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use walkdir::WalkDir;
+use crate::ignore::Ignore;
 use crate::objects::{
     hash_file, is_executable, read_verified_commit, read_verified_tree, resolve_head, Index, Tree,
 };
 
-/// True if any component is VCS metadata. Case-insensitive for Windows and macOS.
-pub fn is_protected_path(rel: &str) -> bool {
-    rel.split(['/', '\\'])
-        .any(|c| c.eq_ignore_ascii_case(".protovcs") || c.eq_ignore_ascii_case(".git"))
-}
+pub use crate::fsutil::is_protected_path;
 
 #[derive(Debug, Default)]
 pub struct Status {
@@ -97,14 +94,14 @@ fn get_index(root: &Path) -> Result<Index> {
     Ok(serde_json::from_reader(reader)?)
 }
 
-fn scan_working_tree(
-    root: &Path,
-    index: &HashMap<String, String>,
-) -> Result<(HashMap<String, String>, HashSet<String>, Vec<String>)> {
+type WorkingTreeScan = (HashMap<String, String>, HashSet<String>, Vec<String>);
+
+fn scan_working_tree(root: &Path, index: &HashMap<String, String>) -> Result<WorkingTreeScan> {
     let mut tracked_hashes = HashMap::with_capacity(index.len());
     let mut tracked_exec = HashSet::new();
     let mut untracked = Vec::new();
     let protovcs_dir = root.join(".protovcs");
+    let ignore = Ignore::load(root).unwrap_or_else(|_| Ignore::empty());
 
     for entry_res in WalkDir::new(root).into_iter().filter_entry(|e| {
         let path = e.path();
@@ -127,7 +124,7 @@ fn scan_working_tree(
                 tracked_exec.insert(rel_path.clone());
             }
             tracked_hashes.insert(rel_path, hash);
-        } else if !is_protected_path(&rel_path) {
+        } else if !is_protected_path(&rel_path) && !ignore.ignored(&rel_path, false) {
             // Files removed from the index but still on disk are untracked,
             // including staged deletions. No need to read or hash them.
             untracked.push(rel_path);

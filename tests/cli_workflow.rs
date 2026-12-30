@@ -840,3 +840,125 @@ fn log_shows_both_sides_of_a_merge() {
     assert_eq!(first.lines().count(), 3);
     assert!(!first.contains(&theirs[..8]));
 }
+
+#[test]
+fn add_skips_gitignore_and_protoignore() {
+    let repo = TempRepo::new("ignore");
+    repo.init();
+    repo.write(".gitignore", b"target/\n*.o\n");
+    repo.write(".protoignore", b"secret.txt\n");
+    repo.write("keep.txt", b"keep");
+    repo.write("secret.txt", b"no");
+    repo.write("foo.o", b"obj");
+    fs::create_dir_all(repo.path().join("target")).unwrap();
+    repo.write("target/out", b"bin");
+    repo.run_ok(&["add", "."]);
+    let status = repo.run_ok(&["status"]);
+    assert!(status.contains("keep.txt"), "{status}");
+    assert!(status.contains(".gitignore"), "{status}");
+    assert!(!status.contains("secret.txt"), "{status}");
+    assert!(!status.contains("foo.o"), "{status}");
+    assert!(!status.contains("target/out"), "{status}");
+}
+
+#[test]
+fn add_warns_about_likely_secrets_but_still_stages() {
+    let repo = TempRepo::new("secrets");
+    repo.init();
+    repo.write("id_rsa", b"not-a-real-key");
+    let out = repo.run(&["add", "id_rsa"]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("secret"), "{err}");
+    assert!(repo.run_ok(&["status"]).contains("id_rsa"));
+}
+
+#[test]
+fn migrate_upgrades_format_1() {
+    let repo = TempRepo::new("migrate");
+    repo.init();
+    fs::write(repo.path().join(".protovcs/format"), "1\n").unwrap();
+    assert!(repo.run_err(&["status"]).contains("migrate"));
+    repo.run_ok(&["migrate"]);
+    repo.run_ok(&["status"]);
+}
+
+#[test]
+fn branch_delete_rename_and_hierarchical_names() {
+    let repo = TempRepo::new("branch-mgmt");
+    repo.init();
+    repo.write("a.txt", b"a");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "base"]);
+    repo.run_ok(&["branch", "feature/foo"]);
+    assert!(repo.run_ok(&["branch"]).contains("feature/foo"));
+    repo.run_err(&["branch", "CON"]);
+    repo.run_ok(&["branch", "-m", "feature/foo", "feature/bar"]);
+    assert!(repo.run_ok(&["branch"]).contains("feature/bar"));
+    repo.run_ok(&["checkout", "feature/bar"]);
+    repo.write("a.txt", b"b");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "more"]);
+    repo.run_ok(&["checkout", "main"]);
+    repo.run_err(&["branch", "-d", "feature/bar"]);
+    repo.run_ok(&["branch", "-D", "feature/bar"]);
+    assert!(!repo.run_ok(&["branch"]).contains("feature/bar"));
+}
+
+#[test]
+fn config_list_unset_and_named_remotes() {
+    let repo = TempRepo::new("config-remote");
+    repo.init();
+    repo.run_ok(&["config", "--list"]);
+    repo.run_ok(&["remote", "add", "backup", "http://127.0.0.1:9"]);
+    let listed = repo.run_ok(&["remote", "list"]);
+    assert!(listed.contains("backup"), "{listed}");
+    repo.run_ok(&["remote", "remove", "backup"]);
+    repo.run_ok(&["config", "--unset", "user.email"]);
+    repo.run_err(&["config", "user.email"]);
+}
+
+#[test]
+fn import_git_records_a_hash_mapping() {
+    let git = TempRepo::new("git-src");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(git.path())
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Git User"]);
+    run_git(&["config", "user.email", "git@example.com"]);
+    git.write("hello.txt", b"from git");
+    run_git(&["add", "hello.txt"]);
+    run_git(&["commit", "-m", "git commit"]);
+
+    let proto = TempRepo::new("git-dst");
+    proto.init();
+    proto.run_ok(&[
+        "import-git",
+        git.path().to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(proto.read("hello.txt"), b"from git");
+    let map = String::from_utf8(proto.read(".protovcs/git-map")).unwrap();
+    assert_eq!(map.split_whitespace().count(), 2, "{map}");
+    proto.run_ok(&["log", "--oneline"]);
+}
+
+#[test]
+fn large_file_stages_without_error() {
+    let repo = TempRepo::new("stream-blob");
+    repo.init();
+    repo.write("big.bin", &vec![7u8; 256 * 1024]);
+    repo.run_ok(&["add", "big.bin"]);
+    repo.run_ok(&["commit", "-m", "big"]);
+    repo.run_ok(&["status"]);
+}
