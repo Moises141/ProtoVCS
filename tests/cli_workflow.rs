@@ -920,36 +920,47 @@ fn config_list_unset_and_named_remotes() {
 
 #[test]
 fn import_git_records_a_hash_mapping() {
+    // Complete history from https://github.com/Moises141/neuralese-rosetta_stone
+    let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("neuralese-rosetta_stone.bundle");
     let git = TempRepo::new("git-src");
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(git.path())
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init"]);
-    run_git(&["config", "user.name", "Git User"]);
-    run_git(&["config", "user.email", "git@example.com"]);
-    git.write("hello.txt", b"from git");
-    run_git(&["add", "hello.txt"]);
-    run_git(&["commit", "-m", "git commit"]);
+    let clone_dir = git.path().join("repo");
+    let clone = Command::new("git")
+        .args([
+            "clone",
+            bundle.to_str().expect("utf-8 bundle path"),
+            clone_dir.to_str().expect("utf-8 clone path"),
+        ])
+        .output()
+        .expect("git");
+    assert!(
+        clone.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
 
     let proto = TempRepo::new("git-dst");
     proto.init();
     proto.run_ok(&[
         "import-git",
-        git.path().to_str().expect("utf-8 path"),
+        clone_dir.to_str().expect("utf-8 path"),
     ]);
-    assert_eq!(proto.read("hello.txt"), b"from git");
+    assert!(
+        proto.path().join("README.md").is_file(),
+        "imported tree should contain README.md"
+    );
+    assert!(
+        proto
+            .path()
+            .join("neuralese-rosetta-base")
+            .join("Cargo.toml")
+            .is_file(),
+        "imported tree should contain the crate manifest"
+    );
     let map = String::from_utf8(proto.read(".protovcs/git-map")).unwrap();
-    assert_eq!(map.split_whitespace().count(), 2, "{map}");
+    assert_eq!(map.lines().filter(|line| !line.is_empty()).count(), 3, "{map}");
     proto.run_ok(&["log", "--oneline"]);
 }
 

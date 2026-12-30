@@ -21,12 +21,19 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 - Lowercase-only public keys, closing the duplicate-identity vote bypass
 - Deleted files can be committed
 - Faster, deterministic `status`
+- Replay protection, full merge hashes, and verify-before-write
+- Private identity key files, Gate change rules, and vote timestamp bounds
+- Per-route body limits, rate limits, and accurate server status codes
+- `.gitignore` / `.protoignore`, secret warnings, and one-way Git import
+- `migrate`, branch delete/rename, named remotes, incremental pull
+- Streaming blob writes
 
 ## Now
 
 - [x] Record the executable bit (patch 4)
 - [x] Split `main.rs` into modules, with no change in behavior
 - [x] Merge commits and line-level `merge`
+- [x] Stability work for a tagged release: trust-model hardening, ignore rules, Git import, migrate, remotes, incremental fetch
 
 ## Milestone 1: new object format
 
@@ -34,6 +41,7 @@ ProtoVCS is Git-like, not Git-compatible. It is a prototype, so formats and prot
 - [x] File mode in each tree entry
 - [x] Commit author and committer with name, email and timezone
 - [x] Remove compatibility code for older formats
+- [x] `migrate` upgrades a format `1` or unmarked repository to format `2`
 
 ## Milestone 2: trust lives in the repository
 
@@ -67,6 +75,8 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 - [ ] Post-quantum signatures for commits, member lists and votes (HTTPS key exchange already is)
 - [x] Download only new history on `pull` and `fetch`
 - [x] Stricter branch name validation
+- [x] Branch delete, rename, and hierarchical names
+- [x] Named remotes and `config --list` / `--unset` / `--global`
 - [ ] Clippy in CI
 
 ## Later
