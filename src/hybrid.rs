@@ -7,17 +7,27 @@
 #![allow(dead_code)] // not called from production code until the board approves
 
 use anyhow::{Result, anyhow, ensure};
+use aws_lc_rs::encoding::AsRawBytes;
 use aws_lc_rs::signature::{
     KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const ED25519_PUBLIC_LEN: usize = 32;
 pub const ED25519_SIG_LEN: usize = 64;
 pub const MLDSA65_PUBLIC_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
+pub const MLDSA65_PRIVATE_LEN: usize = 4032;
+
+/// identity.key v2: magic, version, Ed25519 seed, ML-DSA-65 private key (FIPS 204 expanded form), ML-DSA-65 public key.
+pub const KEY_FILE_MAGIC: &[u8; 4] = b"PVK2";
+pub const KEY_FILE_VERSION: u8 = 1;
+pub const ED25519_SEED_LEN: usize = 32;
+pub const KEY_FILE_LEN: usize = 4 + 1 + ED25519_SEED_LEN + MLDSA65_PRIVATE_LEN + MLDSA65_PUBLIC_LEN;
 
 pub const TAG_ED25519: &str = "ed25519";
 pub const TAG_MLDSA65: &str = "mldsa65";
@@ -75,6 +85,62 @@ impl HybridKeyPair {
             .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?;
         ensure!(used == MLDSA65_SIG_LEN, "unexpected ML-DSA-65 signature length");
         Ok(HybridSignature { ed, pq })
+    }
+}
+
+impl HybridKeyPair {
+    /// A new random identity, using the library's FIPS 204 key generator.
+    pub fn generate() -> Result<Self> {
+        let mut ed_seed = [0u8; ED25519_SEED_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut ed_seed);
+        let ed = SigningKey::from_bytes(&ed_seed);
+        ed_seed.zeroize();
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .map_err(|_| anyhow!("ML-DSA-65 key generation failed"))?;
+        Ok(Self { ed, pq })
+    }
+
+    /// Serialize as identity.key v2. The result holds secret key material, so the
+    /// caller must store it with private-file permissions.
+    pub fn to_key_file(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let private = self
+            .pq
+            .private_key()
+            .as_raw_bytes()
+            .map_err(|_| anyhow!("cannot export the ML-DSA-65 private key"))?;
+        ensure!(
+            private.as_ref().len() == MLDSA65_PRIVATE_LEN,
+            "unexpected ML-DSA-65 private key length"
+        );
+        let mut ed_seed = self.ed.to_bytes();
+        let mut out = Zeroizing::new(Vec::with_capacity(KEY_FILE_LEN));
+        out.extend_from_slice(KEY_FILE_MAGIC);
+        out.push(KEY_FILE_VERSION);
+        out.extend_from_slice(&ed_seed);
+        out.extend_from_slice(private.as_ref());
+        out.extend_from_slice(self.pq.public_key().as_ref());
+        ed_seed.zeroize();
+        Ok(out)
+    }
+
+    /// Load identity.key v2. Rejects the legacy 32-byte file, a wrong magic or
+    /// version, a wrong length, and a stored public key that does not match the private key.
+    pub fn from_key_file(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.len() == KEY_FILE_LEN, "identity.key v2 has the wrong length");
+        ensure!(&bytes[..4] == KEY_FILE_MAGIC, "not an identity.key v2 file");
+        ensure!(bytes[4] == KEY_FILE_VERSION, "unsupported identity.key version {}", bytes[4]);
+        let seed_end = 5 + ED25519_SEED_LEN;
+        let private_end = seed_end + MLDSA65_PRIVATE_LEN;
+        let mut ed_seed: [u8; ED25519_SEED_LEN] = bytes[5..seed_end].try_into()?;
+        let pq = PqdsaKeyPair::from_raw_private_key(&ML_DSA_65_SIGNING, &bytes[seed_end..private_end])
+            .map_err(|_| anyhow!("invalid ML-DSA-65 private key in identity.key"))?;
+        ensure!(
+            pq.public_key().as_ref() == &bytes[private_end..],
+            "ML-DSA-65 public key does not match the private key"
+        );
+        let ed = SigningKey::from_bytes(&ed_seed);
+        ed_seed.zeroize();
+        Ok(Self { ed, pq })
     }
 }
 
@@ -233,5 +299,48 @@ mod tests {
         chars[last] = ALPHABET[index ^ 1];
         let tampered = String::from_utf8(chars).unwrap();
         assert!(decode_tagged(TAG_ED25519, &format!("ed25519:{tampered}"), ED25519_SIG_LEN).is_err());
+    }
+
+    #[test]
+    fn key_file_round_trips_and_keeps_signing() {
+        let k = HybridKeyPair::generate().unwrap();
+        let file = k.to_key_file().unwrap();
+        assert_eq!(file.len(), KEY_FILE_LEN);
+        let loaded = HybridKeyPair::from_key_file(&file).unwrap();
+        assert_eq!(loaded.public(), k.public());
+        let sig = loaded.sign(DOMAIN_VOTE, b"vote").unwrap();
+        verify(&k.public(), DOMAIN_VOTE, b"vote", &sig).unwrap();
+    }
+
+    #[test]
+    fn key_file_rejects_legacy_and_malformed_files() {
+        let k = HybridKeyPair::generate().unwrap();
+        let file = k.to_key_file().unwrap();
+        // legacy identity.key: 32 raw Ed25519 bytes
+        assert!(HybridKeyPair::from_key_file(&[0u8; 32]).is_err());
+        // wrong magic
+        let mut bad_magic = file.to_vec();
+        bad_magic[0] ^= 1;
+        assert!(HybridKeyPair::from_key_file(&bad_magic).is_err());
+        // unknown version
+        let mut bad_version = file.to_vec();
+        bad_version[4] = 2;
+        assert!(HybridKeyPair::from_key_file(&bad_version).is_err());
+        // truncated
+        assert!(HybridKeyPair::from_key_file(&file[..file.len() - 1]).is_err());
+        // public key that no longer matches the private key
+        let mut bad_pub = file.to_vec();
+        let last = bad_pub.len() - 1;
+        bad_pub[last] ^= 1;
+        assert!(HybridKeyPair::from_key_file(&bad_pub).is_err());
+    }
+
+    #[test]
+    fn key_file_rejects_tampered_private_key() {
+        let k = HybridKeyPair::generate().unwrap();
+        let file = k.to_key_file().unwrap();
+        let mut bad = file.to_vec();
+        bad[5 + ED25519_SEED_LEN + 100] ^= 1;
+        assert!(HybridKeyPair::from_key_file(&bad).is_err());
     }
 }
