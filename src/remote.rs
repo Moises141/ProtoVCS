@@ -99,7 +99,7 @@ pub fn remove_remote(root: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()

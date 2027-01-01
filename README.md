@@ -213,7 +213,8 @@ Anyone can read. Every write is signed, so there are no accounts or logins.
 
 ```bash
 # The Host, in a repository with a member list
-proto serve 3333                      # add --bind 0.0.0.0 to accept other machines
+proto serve 3333                      # plain HTTP, this machine only
+proto serve 3333 --bind 0.0.0.0 --tls-cert fullchain.pem --tls-key key.pem
 
 # A contributor
 proto clone http://host:3333 project --trust <root_id>
@@ -234,7 +235,15 @@ Server limits: 32 MiB for a push, 16 KiB for a vote, 4 KiB for a merge, 5 open p
 
 `pull` and `proposal fetch` ask the server only for objects this copy does not already have.
 
-Traffic is plain HTTP. Signatures stop tampering with approvals and commits, but not eavesdropping, and a server can withhold updates. Put it behind a TLS proxy before exposing it.
+#### HTTPS, proxies and plain HTTP
+
+`--tls-cert` and `--tls-key` (PEM) make `serve` speak HTTPS. Certificates are yours to supply, and a renewed one needs a restart. Clients use the system trust store.
+
+Without them `serve` speaks plain HTTP, and refuses an address other machines can reach unless you pass `--allow-http`. Use that only when a reverse proxy or private network protects the traffic. **If you already run `--bind 0.0.0.0` behind a proxy, add `--allow-http`.**
+
+Behind a reverse proxy, `--trusted-proxy <ip>` rate-limits by the client address the proxy appends to `X-Forwarded-For`. The proxy must set that header. Clients behind a forward proxy set `HTTP_PROXY` or `HTTPS_PROXY`.
+
+HTTPS protects traffic in transit, but a server can still withhold updates.
 
 ## Running Tests
 
@@ -253,7 +262,7 @@ cargo test --test network
 
 ## Security Notes
 
-ProtoVCS is an early-stage prototype. Commits, member lists, votes and approvals are signed and checked on every copy. `serve` binds to `127.0.0.1` by default. **Traffic is plaintext HTTP.** The server rate-limits by client address and rejects replayed push and merge requests, but a public deployment still belongs behind a TLS proxy. Until a stable release, keep community servers on localhost.
+ProtoVCS is an early-stage prototype. Commits, member lists, votes and approvals are signed and checked on every copy. `serve` binds to `127.0.0.1` by default. HTTPS is optional (see Community Server). The server rate-limits by client address and rejects replayed push and merge requests. Until a stable release, keep community servers on localhost.
 
 ## Roadmap
 

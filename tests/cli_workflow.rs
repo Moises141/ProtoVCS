@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -972,4 +973,33 @@ fn large_file_stages_without_error() {
     repo.run_ok(&["add", "big.bin"]);
     repo.run_ok(&["commit", "-m", "big"]);
     repo.run_ok(&["status"]);
+}
+
+#[test]
+fn imported_git_authors_are_not_tied_to_the_importers_key() {
+    let source = TempRepo::new("git-source");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(source.path())
+            .args(["-c", "user.name=Original Author", "-c", "user.email=original@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    source.write("a.txt", b"hello");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "first"]);
+
+    let repo = TempRepo::new("git-import");
+    repo.init();
+    let from = source.path().display().to_string();
+    repo.run_ok(&["import-git", &from]);
+    let tip = String::from_utf8(repo.read(".protovcs/refs/heads/main")).expect("utf8");
+    let report = repo.run_ok(&["verify", tip.trim(), "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).expect("json");
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["author_proven"], false);
 }

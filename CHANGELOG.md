@@ -1,3 +1,11 @@
+# Unreleased
+
+- `serve` can speak HTTPS with `--tls-cert` and `--tls-key`.
+- **Breaking:** plain HTTP on a non-loopback address now needs `--allow-http`.
+- `--trusted-proxy` rate-limits by the real client behind a reverse proxy.
+
+This supersedes the 0.1.0-beta.1 note that the server speaks only plain HTTP: `serve` now runs HTTPS with `--tls-cert` and `--tls-key`.
+
 # ProtoVCS 0.1.0-beta.1
 
 First beta of version control where a community decides what reaches `main`.
@@ -9,7 +17,7 @@ First beta of version control where a community decides what reaches `main`.
 - A signed list of the Host and Gates, changed only by majority
 - Proposals that anyone can send and Gates vote on
 - `clone`, `pull` and `push` against a community server
-- - `--json` and `--markdown` output for scripts and AI agents
+- `--json` and `--markdown` output for scripts and AI agents
 - A static Linux download that needs no system libraries
 
 **Before you rely on it**

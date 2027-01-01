@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod commands;
 mod config;
 mod diff;
@@ -15,6 +16,8 @@ mod output;
 mod proposals;
 mod remote;
 mod server;
+#[cfg(test)]
+mod pq_prototype;
 mod repo;
 mod secrets;
 mod status;
@@ -165,6 +168,18 @@ enum Commands {
         /// Address to bind. Defaults to localhost so the node is not exposed on all interfaces.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
+        /// Certificate chain (PEM). Serves HTTPS; needs --tls-key
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        /// Private key (PEM) for --tls-cert
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Allow plain HTTP on an address other machines can reach, e.g. behind a proxy
+        #[arg(long)]
+        allow_http: bool,
+        /// Reverse proxy whose X-Forwarded-For is believed. May be repeated
+        #[arg(long)]
+        trusted_proxy: Vec<std::net::IpAddr>,
     },
     /// Print this node's public key
     Whoami,
@@ -618,7 +633,21 @@ async fn main() -> Result<()> {
 
             Ok(())
         }
-        Commands::Serve { port, bind } => server::run(find_repo_root()?, &bind, port).await,
+        Commands::Serve {
+            port,
+            bind,
+            tls_cert,
+            tls_key,
+            allow_http,
+            trusted_proxy,
+        } => {
+            let options = server::Options {
+                tls: tls_cert.zip(tls_key),
+                allow_http,
+                trusted_proxies: trusted_proxy,
+            };
+            server::run(find_repo_root()?, &bind, port, options).await
+        }
         Commands::Clone { url, dir, trust } => remote::clone(&url, &dir, trust).await,
         Commands::Pull { trust, remote } => {
             remote::pull_from(&find_repo_root()?, &remote, trust).await

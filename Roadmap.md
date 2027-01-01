@@ -71,13 +71,14 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 
 - [x] Warn about likely secrets at `add`
 - [x] Rate limits and storage quotas on public endpoints
-- [ ] TLS
+- [x] TLS
 - [ ] Post-quantum signatures for commits, member lists and votes (HTTPS key exchange already is)
 - [x] Download only new history on `pull` and `fetch`
 - [x] Stricter branch name validation
 - [x] Branch delete, rename, and hierarchical names
 - [x] Named remotes and `config --list` / `--unset` / `--global`
-- [ ] Clippy in CI
+- [x] Clippy in CI (`cargo clippy --all-targets -- -D warnings` runs in the CI test job on Linux and Windows)
+- [x] `scripts/https-check.sh` runs on Linux (LF line endings enforced by `.gitattributes`)
 
 ## Later
 

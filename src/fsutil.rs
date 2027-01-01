@@ -42,10 +42,10 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         tmp_file.write_all(bytes)?;
         // Replacing a file must not reset its permissions.
         #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.is_file() {
-                tmp_file.set_permissions(meta.permissions())?;
-            }
+        if let Ok(meta) = fs::metadata(path)
+            && meta.is_file()
+        {
+            tmp_file.set_permissions(meta.permissions())?;
         }
         tmp_file.sync_all()?;
         Ok(())
