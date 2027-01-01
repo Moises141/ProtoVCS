@@ -10,6 +10,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "axum-server",
+ "base64",
  "chrono",
  "clap",
  "ed25519-dalek",

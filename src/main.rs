@@ -5,6 +5,7 @@ mod diff;
 mod display;
 mod fsutil;
 mod gitimport;
+mod hybrid;
 mod identity;
 mod ignore;
 mod linemerge;

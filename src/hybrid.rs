@@ -1,0 +1,237 @@
+//! Scaffolding for hybrid (Ed25519 + ML-DSA-65) v2 signatures.
+//!
+//! Not yet used by commits, member lists, votes or server auth, so existing
+//! formats are unchanged. The rules here follow Hybrid-PQ-Signatures-Proposal.md:
+//! both halves must verify, signatures are bound to a domain tag, and the
+//! encoding is canonical Base64 with exact lengths.
+#![allow(dead_code)] // not called from production code until the board approves
+
+use anyhow::{Result, anyhow, ensure};
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+pub const ED25519_PUBLIC_LEN: usize = 32;
+pub const ED25519_SIG_LEN: usize = 64;
+pub const MLDSA65_PUBLIC_LEN: usize = 1952;
+pub const MLDSA65_SIG_LEN: usize = 3309;
+
+pub const TAG_ED25519: &str = "ed25519";
+pub const TAG_MLDSA65: &str = "mldsa65";
+
+pub const DOMAIN_COMMIT: &str = "PROTOVCS:COMMIT:v2";
+pub const DOMAIN_MEMBERS: &str = "PROTOVCS:MEMBERS:v2";
+pub const DOMAIN_VOTE: &str = "PROTOVCS:VOTE:v2";
+pub const DOMAIN_AUTH: &str = "PROTOVCS:AUTH:v2";
+
+const FINGERPRINT_DOMAIN: &[u8] = b"PROTOVCS:FINGERPRINT:v2\0";
+
+/// Both halves of a hybrid identity. Seeds come from the key file.
+pub struct HybridKeyPair {
+    ed: SigningKey,
+    pq: PqdsaKeyPair,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridPublicKey {
+    pub ed: [u8; ED25519_PUBLIC_LEN],
+    pub pq: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridSignature {
+    pub ed: [u8; ED25519_SIG_LEN],
+    pub pq: Vec<u8>,
+}
+
+impl HybridKeyPair {
+    /// Rebuild both halves from their 32-byte seeds. The same seeds always give the same keys.
+    pub fn from_seeds(ed_seed: &[u8; 32], pq_seed: &[u8; 32]) -> Result<Self> {
+        let pq = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, pq_seed)
+            .map_err(|_| anyhow!("ML-DSA-65 key generation failed"))?;
+        Ok(Self {
+            ed: SigningKey::from_bytes(ed_seed),
+            pq,
+        })
+    }
+
+    pub fn public(&self) -> HybridPublicKey {
+        HybridPublicKey {
+            ed: self.ed.verifying_key().to_bytes(),
+            pq: self.pq.public_key().as_ref().to_vec(),
+        }
+    }
+
+    pub fn sign(&self, domain: &str, message: &[u8]) -> Result<HybridSignature> {
+        let signed = signed_bytes(domain, message);
+        let ed = self.ed.sign(&signed).to_bytes();
+        let mut pq = vec![0u8; MLDSA65_SIG_LEN];
+        let used = self
+            .pq
+            .sign(&signed, &mut pq)
+            .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?;
+        ensure!(used == MLDSA65_SIG_LEN, "unexpected ML-DSA-65 signature length");
+        Ok(HybridSignature { ed, pq })
+    }
+}
+
+impl HybridPublicKey {
+    /// Domain-separated SHA-256 of both public keys, as 64 lowercase hex characters.
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(FINGERPRINT_DOMAIN);
+        hasher.update(self.ed);
+        hasher.update(&self.pq);
+        hex::encode(hasher.finalize())
+    }
+}
+
+/// Valid only if both the Ed25519 and the ML-DSA-65 signature verify.
+pub fn verify(
+    key: &HybridPublicKey,
+    domain: &str,
+    message: &[u8],
+    sig: &HybridSignature,
+) -> Result<()> {
+    ensure!(key.pq.len() == MLDSA65_PUBLIC_LEN, "bad ML-DSA-65 public key length");
+    ensure!(sig.pq.len() == MLDSA65_SIG_LEN, "bad ML-DSA-65 signature length");
+    let signed = signed_bytes(domain, message);
+    VerifyingKey::from_bytes(&key.ed)?.verify_strict(&signed, &Signature::from_bytes(&sig.ed))?;
+    UnparsedPublicKey::new(&ML_DSA_65, &key.pq)
+        .verify(&signed, &sig.pq)
+        .map_err(|_| anyhow!("bad ML-DSA-65 signature"))
+}
+
+/// Domain tag, a NUL byte, then the message, so a signature made for one purpose
+/// cannot be replayed for another.
+fn signed_bytes(domain: &str, message: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(domain.len() + 1 + message.len());
+    bytes.extend_from_slice(domain.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(message);
+    bytes
+}
+
+/// Encode as `tag:base64`, for example `mldsa65:...`.
+pub fn encode_tagged(tag: &str, bytes: &[u8]) -> String {
+    format!("{tag}:{}", STANDARD.encode(bytes))
+}
+
+/// Decode `tag:base64` strictly: the tag must match, the Base64 must be canonical,
+/// and the decoded length must be exact.
+pub fn decode_tagged(tag: &str, text: &str, expected_len: usize) -> Result<Vec<u8>> {
+    let body = text
+        .strip_prefix(tag)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .ok_or_else(|| anyhow!("expected a {tag}: value"))?;
+    let bytes = STANDARD
+        .decode(body)
+        .map_err(|e| anyhow!("invalid base64: {e}"))?;
+    ensure!(STANDARD.encode(&bytes) == body, "non-canonical base64");
+    ensure!(bytes.len() == expected_len, "wrong decoded length for {tag}");
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn keys() -> HybridKeyPair {
+        HybridKeyPair::from_seeds(&[7u8; 32], &[9u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn sign_then_verify() {
+        let k = keys();
+        let sig = k.sign(DOMAIN_COMMIT, b"commit body").unwrap();
+        verify(&k.public(), DOMAIN_COMMIT, b"commit body", &sig).unwrap();
+    }
+
+    #[test]
+    fn same_seeds_give_same_public_key() {
+        assert_eq!(keys().public(), keys().public());
+    }
+
+    #[test]
+    fn tampered_ed25519_half_is_rejected() {
+        let k = keys();
+        let mut sig = k.sign(DOMAIN_VOTE, b"vote").unwrap();
+        sig.ed[0] ^= 1;
+        assert!(verify(&k.public(), DOMAIN_VOTE, b"vote", &sig).is_err());
+    }
+
+    #[test]
+    fn tampered_ml_dsa_half_is_rejected() {
+        let k = keys();
+        let mut sig = k.sign(DOMAIN_VOTE, b"vote").unwrap();
+        sig.pq[0] ^= 1;
+        assert!(verify(&k.public(), DOMAIN_VOTE, b"vote", &sig).is_err());
+    }
+
+    #[test]
+    fn signature_is_bound_to_its_domain() {
+        let k = keys();
+        let sig = k.sign(DOMAIN_VOTE, b"payload").unwrap();
+        assert!(verify(&k.public(), DOMAIN_COMMIT, b"payload", &sig).is_err());
+        let v1 = k.sign("PROTOVCS:MEMBERS:v1", b"payload").unwrap();
+        assert!(verify(&k.public(), DOMAIN_MEMBERS, b"payload", &v1).is_err());
+    }
+
+    #[test]
+    fn domain_tags_are_distinct_v2_values() {
+        let tags = [DOMAIN_COMMIT, DOMAIN_MEMBERS, DOMAIN_VOTE, DOMAIN_AUTH];
+        for (i, a) in tags.iter().enumerate() {
+            assert!(a.ends_with(":v2"));
+            for b in &tags[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_64_hex_and_separates_keys() {
+        let a = keys().public().fingerprint();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        let other = HybridKeyPair::from_seeds(&[8u8; 32], &[9u8; 32])
+            .unwrap()
+            .public()
+            .fingerprint();
+        assert_ne!(a, other);
+    }
+
+    #[test]
+    fn tagged_base64_round_trips() {
+        let bytes = vec![0xabu8; ED25519_SIG_LEN];
+        let text = encode_tagged(TAG_ED25519, &bytes);
+        assert!(text.starts_with("ed25519:"));
+        assert_eq!(decode_tagged(TAG_ED25519, &text, ED25519_SIG_LEN).unwrap(), bytes);
+    }
+
+    #[test]
+    fn tagged_base64_rejects_bad_input() {
+        let bytes = vec![0xabu8; ED25519_SIG_LEN];
+        let good = encode_tagged(TAG_ED25519, &bytes);
+        // wrong tag
+        assert!(decode_tagged(TAG_MLDSA65, &good, ED25519_SIG_LEN).is_err());
+        // wrong length
+        assert!(decode_tagged(TAG_ED25519, &good, ED25519_SIG_LEN + 1).is_err());
+        // embedded whitespace
+        let spaced = format!("ed25519:{} ", &good["ed25519:".len()..]);
+        assert!(decode_tagged(TAG_ED25519, &spaced, ED25519_SIG_LEN).is_err());
+        // non-canonical: same length, but the unused trailing bits of the last
+        // data character are set, so re-encoding gives different text
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let body = &good["ed25519:".len()..];
+        let mut chars: Vec<u8> = body.bytes().collect();
+        let last = chars.len() - 3; // final data char: its low 4 bits are unused padding
+        let index = ALPHABET.iter().position(|&c| c == chars[last]).unwrap();
+        chars[last] = ALPHABET[index ^ 1];
+        let tampered = String::from_utf8(chars).unwrap();
+        assert!(decode_tagged(TAG_ED25519, &format!("ed25519:{tampered}"), ED25519_SIG_LEN).is_err());
+    }
+}
