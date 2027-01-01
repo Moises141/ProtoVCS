@@ -25,6 +25,8 @@ jobs:
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
@@ -36,6 +38,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit and integration tests
         run: cargo test
