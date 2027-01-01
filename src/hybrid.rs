@@ -23,11 +23,13 @@ pub const MLDSA65_PUBLIC_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
 pub const MLDSA65_PRIVATE_LEN: usize = 4032;
 
-/// identity.key v2: magic, version, Ed25519 seed, ML-DSA-65 private key (FIPS 204 expanded form), ML-DSA-65 public key.
+/// identity.key v2: magic, version, Ed25519 seed, ML-DSA-65 private key (FIPS 204 expanded form), ML-DSA-65 public key, SHA-256 checksum.
 pub const KEY_FILE_MAGIC: &[u8; 4] = b"PVK2";
 pub const KEY_FILE_VERSION: u8 = 1;
 pub const ED25519_SEED_LEN: usize = 32;
-pub const KEY_FILE_LEN: usize = 4 + 1 + ED25519_SEED_LEN + MLDSA65_PRIVATE_LEN + MLDSA65_PUBLIC_LEN;
+pub const KEY_FILE_CHECKSUM_LEN: usize = 32;
+pub const KEY_FILE_LEN: usize =
+    4 + 1 + ED25519_SEED_LEN + MLDSA65_PRIVATE_LEN + MLDSA65_PUBLIC_LEN + KEY_FILE_CHECKSUM_LEN;
 
 pub const TAG_ED25519: &str = "ed25519";
 pub const TAG_MLDSA65: &str = "mldsa65";
@@ -118,24 +120,39 @@ impl HybridKeyPair {
         out.push(KEY_FILE_VERSION);
         out.extend_from_slice(&ed_seed);
         out.extend_from_slice(private.as_ref());
+        drop(private);
         out.extend_from_slice(self.pq.public_key().as_ref());
+        let checksum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &out);
+        out.extend_from_slice(checksum.as_ref());
         ed_seed.zeroize();
         Ok(out)
     }
 
     /// Load identity.key v2. Rejects the legacy 32-byte file, a wrong magic or
-    /// version, a wrong length, and a stored public key that does not match the private key.
+    /// version, a wrong length, a bad checksum, and a stored public key that does
+    /// not match the private key.
     pub fn from_key_file(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() != ED25519_SEED_LEN,
+            "legacy 32-byte identity.key found; migrate to identity.key v2"
+        );
         ensure!(bytes.len() == KEY_FILE_LEN, "identity.key v2 has the wrong length");
         ensure!(&bytes[..4] == KEY_FILE_MAGIC, "not an identity.key v2 file");
         ensure!(bytes[4] == KEY_FILE_VERSION, "unsupported identity.key version {}", bytes[4]);
+        let payload_len = KEY_FILE_LEN - KEY_FILE_CHECKSUM_LEN;
+        let (payload, stored_checksum) = bytes.split_at(payload_len);
+        let actual_checksum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload);
+        ensure!(
+            actual_checksum.as_ref() == stored_checksum,
+            "identity.key v2 checksum mismatch"
+        );
         let seed_end = 5 + ED25519_SEED_LEN;
         let private_end = seed_end + MLDSA65_PRIVATE_LEN;
-        let mut ed_seed: [u8; ED25519_SEED_LEN] = bytes[5..seed_end].try_into()?;
-        let pq = PqdsaKeyPair::from_raw_private_key(&ML_DSA_65_SIGNING, &bytes[seed_end..private_end])
+        let mut ed_seed: [u8; ED25519_SEED_LEN] = payload[5..seed_end].try_into()?;
+        let pq = PqdsaKeyPair::from_raw_private_key(&ML_DSA_65_SIGNING, &payload[seed_end..private_end])
             .map_err(|_| anyhow!("invalid ML-DSA-65 private key in identity.key"))?;
         ensure!(
-            pq.public_key().as_ref() == &bytes[private_end..],
+            pq.public_key().as_ref() == &payload[private_end..],
             "ML-DSA-65 public key does not match the private key"
         );
         let ed = SigningKey::from_bytes(&ed_seed);
@@ -330,9 +347,16 @@ mod tests {
         assert!(HybridKeyPair::from_key_file(&file[..file.len() - 1]).is_err());
         // public key that no longer matches the private key
         let mut bad_pub = file.to_vec();
-        let last = bad_pub.len() - 1;
-        bad_pub[last] ^= 1;
+        bad_pub[KEY_FILE_LEN - KEY_FILE_CHECKSUM_LEN - 1] ^= 1;
         assert!(HybridKeyPair::from_key_file(&bad_pub).is_err());
+        // tampered Ed25519 seed (caught by checksum)
+        let mut bad_seed = file.to_vec();
+        bad_seed[5] ^= 1;
+        assert!(HybridKeyPair::from_key_file(&bad_seed).is_err());
+        // tampered checksum
+        let mut bad_checksum = file.to_vec();
+        bad_checksum[KEY_FILE_LEN - 1] ^= 1;
+        assert!(HybridKeyPair::from_key_file(&bad_checksum).is_err());
     }
 
     #[test]
