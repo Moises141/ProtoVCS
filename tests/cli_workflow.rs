@@ -875,6 +875,18 @@ fn add_warns_about_likely_secrets_but_still_stages() {
 }
 
 #[test]
+fn members_upgrade_registers_pq_key_once() {
+    let repo = TempRepo::new("pq-upgrade");
+    repo.init();
+    repo.run_ok(&["members", "init"]);
+    // identity is v2 from the start, so the upgrade can run
+    assert!(repo.run_ok(&["members", "upgrade"]).contains("Registered"));
+    // a second key for the same member is refused
+    assert!(repo.run_err(&["members", "upgrade"]).contains("already has a PQ key"));
+    repo.run_ok(&["status"]);
+}
+
+#[test]
 fn migrate_upgrades_format_1() {
     let repo = TempRepo::new("migrate");
     repo.init();

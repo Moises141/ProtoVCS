@@ -34,10 +34,13 @@ pub const KEY_FILE_LEN: usize =
 pub const TAG_ED25519: &str = "ed25519";
 pub const TAG_MLDSA65: &str = "mldsa65";
 
-pub const DOMAIN_COMMIT: &str = "PROTOVCS:COMMIT:v2";
-pub const DOMAIN_MEMBERS: &str = "PROTOVCS:MEMBERS:v2";
-pub const DOMAIN_VOTE: &str = "PROTOVCS:VOTE:v2";
-pub const DOMAIN_AUTH: &str = "PROTOVCS:AUTH:v2";
+// Hybrid domains are v3. Classical signatures keep their v1/v2 tags:
+// COMMIT:v2, MEMBERS:v1, PROPOSAL-VOTE:v1, PUSH:v2, MERGE:v2.
+pub const DOMAIN_COMMIT: &str = "PROTOVCS:COMMIT:v3";
+pub const DOMAIN_MEMBERS: &str = "PROTOVCS:MEMBERS:v3";
+pub const DOMAIN_VOTE: &str = "PROTOVCS:PROPOSAL-VOTE:v3";
+pub const DOMAIN_PUSH: &str = "PROTOVCS:PUSH:v3";
+pub const DOMAIN_MERGE: &str = "PROTOVCS:MERGE:v3";
 
 const FINGERPRINT_DOMAIN: &[u8] = b"PROTOVCS:FINGERPRINT:v2\0";
 
@@ -183,6 +186,17 @@ impl HybridPublicKey {
     }
 }
 
+/// Check an ML-DSA-65 signature alone, over the exact bytes the caller signed.
+pub fn verify_mldsa65(public: &[u8], message: &[u8], sig: &[u8]) -> Result<()> {
+    ensure!(
+        public.len() == MLDSA65_PUBLIC_LEN && sig.len() == MLDSA65_SIG_LEN,
+        "bad ML-DSA-65 length"
+    );
+    UnparsedPublicKey::new(&ML_DSA_65, public)
+        .verify(message, sig)
+        .map_err(|_| anyhow!("bad ML-DSA-65 signature"))
+}
+
 /// Valid only if both the Ed25519 and the ML-DSA-65 signature verify.
 pub fn verify(
     key: &HybridPublicKey,
@@ -276,10 +290,10 @@ mod tests {
     }
 
     #[test]
-    fn domain_tags_are_distinct_v2_values() {
-        let tags = [DOMAIN_COMMIT, DOMAIN_MEMBERS, DOMAIN_VOTE, DOMAIN_AUTH];
+    fn domain_tags_are_distinct_v3_values() {
+        let tags = [DOMAIN_COMMIT, DOMAIN_MEMBERS, DOMAIN_VOTE, DOMAIN_PUSH, DOMAIN_MERGE];
         for (i, a) in tags.iter().enumerate() {
-            assert!(a.ends_with(":v2"));
+            assert!(a.ends_with(":v3"));
             for b in &tags[i + 1..] {
                 assert_ne!(a, b);
             }

@@ -15,7 +15,11 @@
 
 use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
-use crate::identity::get_or_create_identity;
+use crate::identity::{get_or_create_identity, load_hybrid_identity};
+use crate::hybrid::{
+    DOMAIN_MEMBERS, MLDSA65_PUBLIC_LEN, MLDSA65_SIG_LEN, TAG_MLDSA65, decode_tagged,
+    encode_tagged, verify_mldsa65,
+};
 use crate::objects::{normalize_hash, object_id, read_object, write_object, Kind};
 use crate::output::{self, Format};
 use serde::Serialize;
@@ -37,15 +41,17 @@ pub enum Action {
     Handover,
     Reset,
     Fork,
+    Upgrade,
 }
 
 impl Action {
-    const ALL: [Action; 5] = [
+    const ALL: [Action; 6] = [
         Action::Genesis,
         Action::Change,
         Action::Handover,
         Action::Reset,
         Action::Fork,
+        Action::Upgrade,
     ];
 
     fn name(self) -> &'static str {
@@ -55,6 +61,7 @@ impl Action {
             Action::Handover => "handover",
             Action::Reset => "reset",
             Action::Fork => "fork",
+            Action::Upgrade => "upgrade",
         }
     }
 }
@@ -71,6 +78,10 @@ pub struct Record {
     /// after it must use this list or a newer one.
     pub decisions: Option<String>,
     pub signatures: BTreeMap<String, String>,
+    /// Upgrade records only: the member's ML-DSA-65 public key, `mldsa65:<base64>`, by Ed25519 key.
+    pub pq_keys: BTreeMap<String, String>,
+    /// Upgrade records only: the member's ML-DSA-65 signature over the same message as its Ed25519 signature.
+    pub pq_signatures: BTreeMap<String, String>,
 }
 
 fn verifying_key(key: &str) -> Result<VerifyingKey> {
@@ -100,6 +111,9 @@ impl Record {
         for gate in &self.gates {
             text.push_str(&format!("gate {}\n", gate));
         }
+        for (member, pq_key) in &self.pq_keys {
+            text.push_str(&format!("pq-key {} {}\n", member, pq_key));
+        }
         if let Some(reason) = &self.reason {
             text.push_str(&format!("reason {}\n", reason));
         }
@@ -115,6 +129,9 @@ impl Record {
         for (key, signature) in &self.signatures {
             text.push_str(&format!("signature {} {}\n", key, signature));
         }
+        for (key, signature) in &self.pq_signatures {
+            text.push_str(&format!("pq-signature {} {}\n", key, signature));
+        }
         text
     }
 
@@ -125,6 +142,8 @@ impl Record {
         let mut gates = BTreeSet::new();
         let mut decisions = None;
         let mut signatures = BTreeMap::new();
+        let mut pq_keys = BTreeMap::new();
+        let mut pq_signatures = BTreeMap::new();
         for line in text.lines() {
             let (field, value) = line.split_once(' ').context("Malformed member list")?;
             match field {
@@ -143,6 +162,14 @@ impl Record {
                     let (key, sig) = value.split_once(' ').context("Malformed signature")?;
                     signatures.insert(key.to_string(), sig.to_string());
                 }
+                "pq-key" => {
+                    let (key, pq) = value.split_once(' ').context("Malformed PQ key")?;
+                    pq_keys.insert(key.to_string(), pq.to_string());
+                }
+                "pq-signature" => {
+                    let (key, sig) = value.split_once(' ').context("Malformed PQ signature")?;
+                    pq_signatures.insert(key.to_string(), sig.to_string());
+                }
                 _ => bail!("Unknown field in member list: {}", field),
             }
         }
@@ -155,6 +182,8 @@ impl Record {
             reason,
             decisions,
             signatures,
+            pq_keys,
+            pq_signatures,
         };
         if record.encode() != text {
             bail!("Member list is not in canonical form");
@@ -163,7 +192,13 @@ impl Record {
     }
 
     fn message(&self) -> Vec<u8> {
-        format!("PROTOVCS:MEMBERS:v1\0{}", self.body()).into_bytes()
+        // Upgrade records use the hybrid domain. Every other record keeps its v1 tag.
+        let tag = if self.action == Action::Upgrade {
+            DOMAIN_MEMBERS
+        } else {
+            "PROTOVCS:MEMBERS:v1"
+        };
+        format!("{tag}\0{}", self.body()).into_bytes()
     }
 
     pub fn sign(&mut self, key: &SigningKey) {
@@ -216,6 +251,9 @@ impl Record {
         if matches!(self.action, Action::Reset | Action::Fork) && self.reason.is_none() {
             bail!("A {} needs a reason", self.action.name());
         }
+        if self.action != Action::Upgrade && (!self.pq_keys.is_empty() || !self.pq_signatures.is_empty()) {
+            bail!("Only an upgrade record may carry PQ keys");
+        }
         let signers = self.signers()?;
         let signed_by_host = signers.contains(self.host.as_str());
 
@@ -260,10 +298,84 @@ impl Record {
                     bail!("Only the Host can reset the Gates");
                 }
             }
+            Action::Upgrade => self.check_upgrade(previous, &signers)?,
             Action::Genesis | Action::Fork => {}
         }
         Ok(())
     }
+
+    /// An upgrade binds one ML-DSA-65 key to a Gate. It changes nothing else, and the
+    /// member must sign it with both keys. A member may register only one key.
+    fn check_upgrade(&self, previous: &Record, signers: &BTreeSet<&str>) -> Result<()> {
+        if self.gates != previous.gates || self.host != previous.host {
+            bail!("An upgrade may not change the Gates or the Host");
+        }
+        if self.pq_keys.len() != 1 || self.pq_signatures.len() != 1 {
+            bail!("An upgrade binds exactly one PQ key and carries one PQ signature");
+        }
+        let member = self.pq_keys.keys().next().context("An upgrade needs a member")?.as_str();
+        if !previous.gates.contains(member) {
+            bail!("Only a Gate can upgrade its key");
+        }
+        if signers.len() != 1 || !signers.contains(member) {
+            bail!("An upgrade must be signed by the member it binds, and by no one else");
+        }
+        if previous.pq_keys.contains_key(member) {
+            bail!("This member already has a PQ key; changing it needs a rotation");
+        }
+        let pq_key = &self.pq_keys[member];
+        let pq_sig = self
+            .pq_signatures
+            .get(member)
+            .context("An upgrade needs a PQ signature from the same member")?;
+        let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
+        let sig = decode_tagged(TAG_MLDSA65, pq_sig, MLDSA65_SIG_LEN)?;
+        verify_mldsa65(&public, &self.message(), &sig)
+            .context("Bad ML-DSA-65 signature on upgrade")
+    }
+}
+
+/// The ML-DSA-65 key each member registered, from verified records. A member with two keys is an error.
+#[allow(dead_code)] // used by hybrid commit verification in the next step
+fn bindings_from(records: &[(String, Record)]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for (id, record) in records {
+        for (member, pq_key) in &record.pq_keys {
+            let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
+            if out.insert(member.clone(), public).is_some() {
+                bail!("Member {} has more than one PQ key (in {})", member, id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The registered ML-DSA-65 key of every member in the current member list.
+#[allow(dead_code)] // used by hybrid commit verification in the next step
+pub fn pq_bindings(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    bindings_from(&history(root)?)
+}
+
+/// Register this identity's ML-DSA-65 key. Needs identity.key v2.
+pub fn upgrade(root: &Path) -> Result<()> {
+    let (previous_id, previous) = history(root)?.remove(0);
+    let pair = load_hybrid_identity(root)?;
+    let member = hex::encode(pair.public().ed);
+    let mut record = new_record(Some(previous_id), Action::Upgrade, previous.host.clone());
+    record.gates = previous.gates.clone();
+    record.decisions = decision_head(root)?;
+    record
+        .pq_keys
+        .insert(member.clone(), encode_tagged(TAG_MLDSA65, &pair.public().pq));
+    let sig = pair.sign(DOMAIN_MEMBERS, record.body().as_bytes())?;
+    record.signatures.insert(member.clone(), hex::encode(sig.ed));
+    record
+        .pq_signatures
+        .insert(member, encode_tagged(TAG_MLDSA65, &sig.pq));
+    record.check(Some(&previous))?;
+    let id = store(root, &record)?;
+    println!("Registered your ML-DSA-65 key. Member list: {}", id);
+    Ok(())
 }
 
 fn read_record(root: &Path, id: &str) -> Result<Record> {
@@ -489,6 +601,8 @@ fn new_record(previous: Option<String>, action: Action, host: String) -> Record 
         reason: None,
         decisions: None,
         signatures: BTreeMap::new(),
+        pq_keys: BTreeMap::new(),
+        pq_signatures: BTreeMap::new(),
     }
 }
 
@@ -704,6 +818,83 @@ mod tests {
             r.sign(&key(n));
         }
         r
+    }
+
+    /// An upgrade for `member` (Ed25519 seed `[member; 32]`), signed with both keys from `pair`.
+    fn upgrade_for(previous: &Record, member: u8, pair: &crate::hybrid::HybridKeyPair) -> Record {
+        let mut r = new_record(
+            Some("0".repeat(64)),
+            Action::Upgrade,
+            previous.host.clone(),
+        );
+        r.gates = previous.gates.clone();
+        let member_hex = public_hex(&key(member));
+        r.pq_keys
+            .insert(member_hex.clone(), encode_tagged(TAG_MLDSA65, &pair.public().pq));
+        let sig = pair.sign(DOMAIN_MEMBERS, r.body().as_bytes()).unwrap();
+        r.signatures.insert(member_hex.clone(), hex::encode(sig.ed));
+        r.pq_signatures
+            .insert(member_hex, encode_tagged(TAG_MLDSA65, &sig.pq));
+        r
+    }
+
+    fn pair(member: u8, pq_seed: u8) -> crate::hybrid::HybridKeyPair {
+        crate::hybrid::HybridKeyPair::from_seeds(&[member; 32], &[pq_seed; 32]).unwrap()
+    }
+
+    #[test]
+    fn upgrade_with_both_signatures_is_accepted() {
+        let g = record(Action::Genesis, &[1], &[1]);
+        let r = upgrade_for(&g, 1, &pair(1, 77));
+        r.check(Some(&g)).unwrap();
+        let text = r.encode();
+        assert_eq!(Record::parse(&text).unwrap().encode(), text);
+    }
+
+    #[test]
+    fn upgrade_with_a_forged_pq_signature_is_rejected() {
+        let g = record(Action::Genesis, &[1], &[1]);
+        let mut r = upgrade_for(&g, 1, &pair(1, 77));
+        let forged = pair(1, 78).sign(DOMAIN_MEMBERS, r.body().as_bytes()).unwrap();
+        r.pq_signatures
+            .insert(public_hex(&key(1)), encode_tagged(TAG_MLDSA65, &forged.pq));
+        assert!(r.check(Some(&g)).is_err());
+    }
+
+    #[test]
+    fn upgrade_by_a_non_gate_is_rejected() {
+        let g = record(Action::Genesis, &[1], &[1]);
+        assert!(upgrade_for(&g, 9, &pair(9, 77)).check(Some(&g)).is_err());
+    }
+
+    #[test]
+    fn upgrade_cannot_change_gates_or_add_a_second_key() {
+        let g = record(Action::Genesis, &[1], &[1]);
+        let mut changed = upgrade_for(&g, 1, &pair(1, 77));
+        changed.gates.insert(public_hex(&key(2)));
+        assert!(changed.check(Some(&g)).is_err());
+
+        let first = upgrade_for(&g, 1, &pair(1, 77));
+        first.check(Some(&g)).unwrap();
+        let second = upgrade_for(&first, 1, &pair(1, 79));
+        assert!(second.check(Some(&first)).is_err());
+    }
+
+    #[test]
+    fn pq_fields_are_only_allowed_on_upgrades() {
+        let mut change = record(Action::Change, &[1], &[1]);
+        change.pq_keys.insert(public_hex(&key(1)), "mldsa65:AAAA".into());
+        let g = record(Action::Genesis, &[1], &[1]);
+        assert!(change.check(Some(&g)).is_err());
+    }
+
+    #[test]
+    fn a_member_with_two_registered_keys_is_an_error() {
+        let g = record(Action::Genesis, &[1], &[1]);
+        let a = upgrade_for(&g, 1, &pair(1, 77));
+        let b = upgrade_for(&g, 1, &pair(1, 78));
+        let history = vec![("b".to_string(), b), ("a".to_string(), a)];
+        assert!(bindings_from(&history).is_err());
     }
 
     #[test]

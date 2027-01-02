@@ -292,6 +292,8 @@ async fn cmd_proposal(command: ProposalCommand, format: Format) -> Result<()> {
 
 #[derive(Subcommand)]
 enum MembersCommand {
+    /// Register this identity's ML-DSA-65 key in the member list.
+    Upgrade,
     /// Start the list, with this identity as Host and first Gate
     Init,
     /// Show the verified list and its history
@@ -338,6 +340,7 @@ fn cmd_members(command: MembersCommand, format: Format) -> Result<()> {
     let root = find_repo_root()?;
     match command {
         MembersCommand::Init => members::init(&root),
+        MembersCommand::Upgrade => members::upgrade(&root),
         MembersCommand::Show => members::show(&root, format),
         MembersCommand::Export { output } => members::export(&root, &output),
         MembersCommand::Import { file, trust } => members::import(&root, &file, trust),

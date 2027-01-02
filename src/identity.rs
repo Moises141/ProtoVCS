@@ -148,6 +148,20 @@ pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
     }
 }
 
+/// The identity as a hybrid key pair. Needs identity.key v2; a legacy key must be migrated first.
+pub fn load_hybrid_identity(root: &Path) -> Result<HybridKeyPair> {
+    let id_path = root.join(".protovcs/identity.key");
+    restrict_private_file(&id_path)?;
+    let mut bytes = fs::read(&id_path)?;
+    let pair = if bytes.len() == KEY_FILE_LEN {
+        HybridKeyPair::from_key_file(&bytes)
+    } else {
+        Err(anyhow::anyhow!("identity.key is not v2; run `proto migrate` first"))
+    };
+    bytes.zeroize();
+    pair
+}
+
 /// Result of `proto migrate` for the identity key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IdentityUpgrade {
