@@ -24,7 +24,7 @@ pub(crate) fn store_blob(root: &Path, src: &Path) -> Result<String> {
 }
 
 /// Marks the on-disk format, so older repositories are refused clearly.
-pub(crate) const FORMAT: &str = "2\n";
+pub(crate) const FORMAT: &str = "3\n";
 
 pub(crate) fn check_format(root: &Path) -> Result<()> {
     let found = fs::read_to_string(root.join(".protovcs/format")).unwrap_or_default();
@@ -61,16 +61,17 @@ pub(crate) fn migrate() -> Result<()> {
     let path = root.join(".protovcs/format");
     let found = fs::read_to_string(&path).unwrap_or_default();
     if found == FORMAT {
-        println!("Already on format 2.");
+        println!("Already on format 3.");
         return Ok(());
     }
     // Format 1 and unmarked repositories used the same object layout that
     // format 2 named. If HEAD and objects are readable, record the new mark.
-    if (found.is_empty() || found == "1\n" || found == "1")
+    // Format 3 keeps the same object layout and adds hybrid commit fields, so format 2 upgrades in place.
+    if (found.is_empty() || found == "1\n" || found == "1" || found == "2\n" || found == "2")
         && root.join(".protovcs/HEAD").exists()
     {
         fs::write(&path, FORMAT)?;
-        println!("Migrated repository format to 2.");
+        println!("Migrated repository format to 3.");
         return Ok(());
     }
     anyhow::bail!(

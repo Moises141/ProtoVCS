@@ -918,6 +918,22 @@ fn migrate_upgrades_format_1() {
 }
 
 #[test]
+fn migrate_upgrades_format_2_to_3_and_keeps_history() {
+    let repo = TempRepo::new("migrate-3");
+    repo.init();
+    repo.write("a.txt", b"a");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "base"]);
+    let log_before = repo.run_ok(&["log"]);
+    fs::write(repo.path().join(".protovcs/format"), "2\n").unwrap();
+    assert!(repo.run_err(&["status"]).contains("migrate"));
+    repo.run_ok(&["migrate"]);
+    assert_eq!(fs::read_to_string(repo.path().join(".protovcs/format")).unwrap(), "3\n");
+    assert_eq!(repo.run_ok(&["log"]), log_before);
+    assert!(repo.run_ok(&["migrate"]).contains("format 3"));
+}
+
+#[test]
 fn branch_delete_rename_and_hierarchical_names() {
     let repo = TempRepo::new("branch-mgmt");
     repo.init();
