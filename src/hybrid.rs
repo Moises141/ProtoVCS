@@ -318,6 +318,13 @@ mod tests {
         assert!(decode_tagged(TAG_ED25519, &format!("ed25519:{tampered}"), ED25519_SIG_LEN).is_err());
     }
 
+    /// Recompute the trailing checksum so a test can reach the check after it.
+    fn refresh_checksum(file: &mut [u8]) {
+        let payload_len = KEY_FILE_LEN - KEY_FILE_CHECKSUM_LEN;
+        let sum = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &file[..payload_len]);
+        file[payload_len..].copy_from_slice(sum.as_ref());
+    }
+
     #[test]
     fn key_file_round_trips_and_keeps_signing() {
         let k = HybridKeyPair::generate().unwrap();
@@ -348,7 +355,9 @@ mod tests {
         // public key that no longer matches the private key
         let mut bad_pub = file.to_vec();
         bad_pub[KEY_FILE_LEN - KEY_FILE_CHECKSUM_LEN - 1] ^= 1;
-        assert!(HybridKeyPair::from_key_file(&bad_pub).is_err());
+        refresh_checksum(&mut bad_pub);
+        let err = HybridKeyPair::from_key_file(&bad_pub).err().unwrap();
+        assert!(err.to_string().contains("does not match"), "{err}");
         // tampered Ed25519 seed (caught by checksum)
         let mut bad_seed = file.to_vec();
         bad_seed[5] ^= 1;
@@ -365,6 +374,7 @@ mod tests {
         let file = k.to_key_file().unwrap();
         let mut bad = file.to_vec();
         bad[5 + ED25519_SEED_LEN + 100] ^= 1;
+        refresh_checksum(&mut bad);
         assert!(HybridKeyPair::from_key_file(&bad).is_err());
     }
 }
