@@ -908,6 +908,43 @@ fn hybrid_commits_report_whether_the_pq_key_is_registered() {
 }
 
 #[test]
+fn hybrid_member_change_is_signed_by_registered_gates() {
+    let host = TempRepo::new("hybrid-change-host");
+    let other = TempRepo::new("hybrid-change-other");
+    host.init();
+    other.init();
+    host.run_ok(&["members", "init"]);
+    let key = |r: &TempRepo| r.run_ok(&["whoami"]).trim().to_string();
+    host.run_ok(&["members", "upgrade"]);
+
+    let draft = host.path().join("hybrid-change.txt");
+    let draft = draft.to_str().expect("utf-8 path");
+    host.run_ok(&["members", "propose", "--add", &key(&other), "-o", draft]);
+    // the host registered its PQ key, so it can sign the hybrid draft
+    host.run_ok(&["members", "sign", draft]);
+    host.run_ok(&["members", "apply", draft]);
+    assert!(host.run_ok(&["members", "show"]).contains("two Gates"));
+    // a replay is refused
+    host.run_err(&["members", "apply", draft]);
+}
+
+#[test]
+fn unregistered_identity_cannot_sign_a_hybrid_draft() {
+    let host = TempRepo::new("hybrid-draft-host");
+    let outsider = TempRepo::new("hybrid-draft-outsider");
+    host.init();
+    outsider.init();
+    host.run_ok(&["members", "init"]);
+    host.run_ok(&["members", "upgrade"]);
+    let draft = host.path().join("hybrid-draft.txt");
+    let draft = draft.to_str().expect("utf-8 path").to_string();
+    let other_key = outsider.run_ok(&["whoami"]).trim().to_string();
+    host.run_ok(&["members", "propose", "--add", &other_key, "-o", &draft]);
+    // the outsider has no member list and no registered key
+    outsider.run_err(&["members", "sign", &draft]);
+}
+
+#[test]
 fn migrate_upgrades_format_1() {
     let repo = TempRepo::new("migrate");
     repo.init();
