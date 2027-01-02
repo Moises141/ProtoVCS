@@ -91,15 +91,26 @@ impl HybridKeyPair {
 }
 
 impl HybridKeyPair {
-    /// A new random identity, using the library's FIPS 204 key generator.
+    /// A new random identity: random Ed25519 seed, fresh ML-DSA-65 key from the library's FIPS 204 generator.
     pub fn generate() -> Result<Self> {
         let mut ed_seed = [0u8; ED25519_SEED_LEN];
         rand::rngs::OsRng.fill_bytes(&mut ed_seed);
-        let ed = SigningKey::from_bytes(&ed_seed);
+        let pair = Self::with_ed25519_seed(&ed_seed);
         ed_seed.zeroize();
+        pair
+    }
+
+    /// Keep an existing Ed25519 identity and add a new ML-DSA-65 key. The Ed25519 public key is unchanged.
+    pub fn with_ed25519_seed(ed_seed: &[u8; ED25519_SEED_LEN]) -> Result<Self> {
+        let ed = SigningKey::from_bytes(ed_seed);
         let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
             .map_err(|_| anyhow!("ML-DSA-65 key generation failed"))?;
         Ok(Self { ed, pq })
+    }
+
+    /// The Ed25519 half, which existing code still uses for signing.
+    pub fn ed25519_signing_key(&self) -> SigningKey {
+        self.ed.clone()
     }
 
     /// Serialize as identity.key v2. The result holds secret key material, so the

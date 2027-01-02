@@ -1,9 +1,8 @@
 use anyhow::Result;
 #[cfg(windows)]
 use anyhow::Context;
+use crate::hybrid::{ED25519_SEED_LEN, HybridKeyPair, KEY_FILE_LEN};
 use ed25519_dalek::SigningKey;
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -121,21 +120,155 @@ fn key_from_bytes(mut bytes: Vec<u8>) -> Result<SigningKey> {
     Ok(key)
 }
 
+/// Ed25519 signing key from either identity.key format. Existing callers keep
+/// signing with Ed25519 until hybrid signatures are wired in.
+fn ed25519_from_file_bytes(mut bytes: Vec<u8>) -> Result<SigningKey> {
+    let key = if bytes.len() == KEY_FILE_LEN {
+        HybridKeyPair::from_key_file(&bytes).map(|pair| pair.ed25519_signing_key())
+    } else {
+        key_from_bytes(bytes.clone())
+    };
+    bytes.zeroize();
+    key
+}
+
 pub fn get_or_create_identity(root: &Path) -> Result<SigningKey> {
     let id_path = root.join(".protovcs/identity.key");
 
     if id_path.exists() {
         restrict_private_file(&id_path)?;
-        key_from_bytes(fs::read(&id_path)?)
+        ed25519_from_file_bytes(fs::read(&id_path)?)
     } else {
-        let mut rng = StdRng::from_entropy();
-        let signing_key = SigningKey::generate(&mut rng);
-        let mut secret = signing_key.to_bytes();
-        let write_res = write_identity_key(&id_path, &secret);
-        secret.zeroize();
-        write_res?;
-        // Another process may have installed a key first.
+        // New identities are written as identity.key v2.
+        let file = HybridKeyPair::generate()?.to_key_file()?;
+        write_identity_key(&id_path, &file)?;
+        // Another process may have installed a key first, so read back what is on disk.
         restrict_private_file(&id_path)?;
-        key_from_bytes(fs::read(&id_path)?)
+        ed25519_from_file_bytes(fs::read(&id_path)?)
+    }
+}
+
+/// Result of `proto migrate` for the identity key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdentityUpgrade {
+    NoIdentity,
+    AlreadyCurrent,
+    Upgraded,
+}
+
+/// Replace a legacy 32-byte identity.key with identity.key v2. The Ed25519 seed is
+/// kept, so the Ed25519 public key and existing member records stay valid.
+/// Unlike `write_identity_key`, this replaces the existing file atomically.
+pub fn upgrade_identity_key(root: &Path) -> Result<IdentityUpgrade> {
+    let id_path = root.join(".protovcs/identity.key");
+    if !id_path.exists() {
+        return Ok(IdentityUpgrade::NoIdentity);
+    }
+    restrict_private_file(&id_path)?;
+    let mut bytes = fs::read(&id_path)?;
+    if bytes.len() == KEY_FILE_LEN {
+        HybridKeyPair::from_key_file(&bytes)?; // must be a valid v2 file
+        bytes.zeroize();
+        return Ok(IdentityUpgrade::AlreadyCurrent);
+    }
+    if bytes.len() != ED25519_SEED_LEN {
+        bytes.zeroize();
+        anyhow::bail!("identity.key is neither a legacy 32-byte key nor identity.key v2");
+    }
+    let mut seed = [0u8; ED25519_SEED_LEN];
+    seed.copy_from_slice(&bytes);
+    let pair = HybridKeyPair::with_ed25519_seed(&seed);
+    seed.zeroize();
+    bytes.zeroize();
+    let file = pair?.to_key_file()?;
+    replace_identity_key(&id_path, &file)?;
+    Ok(IdentityUpgrade::Upgraded)
+}
+
+/// Atomic replace: write a private temp file, then rename it over the target.
+fn replace_identity_key(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("identity.key has no parent directory"))?;
+    let tmp_path = unique_tmp_path(parent, "identity.key");
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = open_private_tmp(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    restrict_private_file(&tmp_path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    restrict_private_file(path)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "proto-identity-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join(".protovcs")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn new_identity_is_written_as_v2_and_is_stable() {
+        let root = temp_root("new");
+        let first = get_or_create_identity(&root).unwrap();
+        assert_eq!(fs::read(root.join(".protovcs/identity.key")).unwrap().len(), KEY_FILE_LEN);
+        let again = get_or_create_identity(&root).unwrap();
+        assert_eq!(first.verifying_key(), again.verifying_key());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn legacy_identity_still_loads_with_the_same_ed25519_key() {
+        let root = temp_root("legacy");
+        let seed = [42u8; 32];
+        fs::write(root.join(".protovcs/identity.key"), seed).unwrap();
+        let key = get_or_create_identity(&root).unwrap();
+        assert_eq!(key.verifying_key(), SigningKey::from_bytes(&seed).verifying_key());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn upgrade_keeps_the_ed25519_identity() {
+        let root = temp_root("upgrade");
+        let seed = [42u8; 32];
+        fs::write(root.join(".protovcs/identity.key"), seed).unwrap();
+        let before = SigningKey::from_bytes(&seed).verifying_key();
+
+        assert_eq!(upgrade_identity_key(&root).unwrap(), IdentityUpgrade::Upgraded);
+        let bytes = fs::read(root.join(".protovcs/identity.key")).unwrap();
+        assert_eq!(bytes.len(), KEY_FILE_LEN);
+        assert_eq!(get_or_create_identity(&root).unwrap().verifying_key(), before);
+
+        assert_eq!(upgrade_identity_key(&root).unwrap(), IdentityUpgrade::AlreadyCurrent);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn upgrade_reports_missing_identity_and_rejects_unknown_files() {
+        let root = temp_root("edge");
+        assert_eq!(upgrade_identity_key(&root).unwrap(), IdentityUpgrade::NoIdentity);
+        fs::write(root.join(".protovcs/identity.key"), b"not a key").unwrap();
+        assert!(upgrade_identity_key(&root).is_err());
+        fs::remove_dir_all(root).ok();
     }
 }

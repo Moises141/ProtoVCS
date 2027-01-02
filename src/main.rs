@@ -468,7 +468,18 @@ async fn main() -> Result<()> {
             let git_repo = path.unwrap_or_else(|| PathBuf::from("."));
             gitimport::import(&root, &git_repo)
         }
-        Commands::Migrate => repo::migrate(),
+        Commands::Migrate => {
+            repo::migrate()?;
+            let root = find_repo_root()?;
+            match identity::upgrade_identity_key(&root)? {
+                identity::IdentityUpgrade::Upgraded => println!(
+                    "Upgraded identity.key to v2. Your Ed25519 identity is unchanged. Back up the new identity.key."
+                ),
+                identity::IdentityUpgrade::AlreadyCurrent => println!("identity.key is already v2."),
+                identity::IdentityUpgrade::NoIdentity => {}
+            }
+            Ok(())
+        }
         Commands::Remote { command } => {
             let root = find_repo_root()?;
             match command {
