@@ -887,6 +887,27 @@ fn members_upgrade_registers_pq_key_once() {
 }
 
 #[test]
+fn hybrid_commits_report_whether_the_pq_key_is_registered() {
+    let repo = TempRepo::new("hybrid-commit");
+    repo.init();
+    repo.write("a.txt", b"a");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "before membership"]);
+    let first = branch_tip(&repo, "main");
+    let unbound = repo.run_ok(&["verify", &first]);
+    assert!(unbound.contains("NOT registered"), "{unbound}");
+
+    repo.run_ok(&["members", "init"]);
+    repo.run_ok(&["members", "upgrade"]);
+    repo.write("b.txt", b"b");
+    repo.run_ok(&["add", "b.txt"]);
+    repo.run_ok(&["commit", "-m", "after membership"]);
+    let second = branch_tip(&repo, "main");
+    let bound = repo.run_ok(&["verify", &second]);
+    assert!(bound.contains("key registered in the member list"), "{bound}");
+}
+
+#[test]
 fn migrate_upgrades_format_1() {
     let repo = TempRepo::new("migrate");
     repo.init();

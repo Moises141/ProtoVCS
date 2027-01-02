@@ -3,7 +3,6 @@
 
 use crate::config;
 use crate::fsutil::write_file_atomic;
-use crate::identity::get_or_create_identity;
 use crate::objects::{read_blob, read_verified_commit, read_verified_tree, resolve_head};
 use crate::objects::{validate_branch_name, Commit, Index, Person, Tree};
 use crate::repo::{load_index, save_index, store_blob};
@@ -144,8 +143,9 @@ pub fn import(proto: &Path, git_repo: &Path) -> Result<()> {
     let (Some(name), Some(email)) = (config.user_name, config.user_email) else {
         bail!("Set user.name and user.email before importing.");
     };
-    let key = get_or_create_identity(proto)?;
-    let key_hex = hex::encode(key.verifying_key().to_bytes());
+    let pair = crate::identity::get_or_create_hybrid_identity(proto)?;
+    let bindings = crate::members::pq_bindings(proto)?;
+    let key_hex = hex::encode(pair.public().ed);
 
     let order = git_text(
         git_repo,
@@ -196,7 +196,7 @@ pub fn import(proto: &Path, git_repo: &Path) -> Result<()> {
             parsed.message.trim_end(),
             parsed.id
         );
-        let commit = Commit::create_signed(tree, parents, author, committer, &key, message)?;
+        let commit = Commit::create_hybrid(tree, parents, author, committer, &pair, &bindings, message)?;
         let proto_id = commit.store(proto)?;
         mapped.insert(parsed.id.clone(), proto_id.clone());
         map_text.push_str(&format!("{} {}\n", parsed.id, proto_id));

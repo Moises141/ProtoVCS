@@ -335,14 +335,21 @@ impl Record {
     }
 }
 
+/// A registered ML-DSA-65 key, and when it was registered (the upgrade record's time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PqBinding {
+    pub public: Vec<u8>,
+    pub since: i64,
+}
+
 /// The ML-DSA-65 key each member registered, from verified records. A member with two keys is an error.
-#[allow(dead_code)] // used by hybrid commit verification in the next step
-fn bindings_from(records: &[(String, Record)]) -> Result<BTreeMap<String, Vec<u8>>> {
+fn bindings_from(records: &[(String, Record)]) -> Result<BTreeMap<String, PqBinding>> {
     let mut out = BTreeMap::new();
     for (id, record) in records {
         for (member, pq_key) in &record.pq_keys {
             let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
-            if out.insert(member.clone(), public).is_some() {
+            let binding = PqBinding { public, since: record.time };
+            if out.insert(member.clone(), binding).is_some() {
                 bail!("Member {} has more than one PQ key (in {})", member, id);
             }
         }
@@ -351,8 +358,10 @@ fn bindings_from(records: &[(String, Record)]) -> Result<BTreeMap<String, Vec<u8
 }
 
 /// The registered ML-DSA-65 key of every member in the current member list.
-#[allow(dead_code)] // used by hybrid commit verification in the next step
-pub fn pq_bindings(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+pub fn pq_bindings(root: &Path) -> Result<BTreeMap<String, PqBinding>> {
+    if read_ref(root, HEAD_FILE)?.is_none() {
+        return Ok(BTreeMap::new());
+    }
     bindings_from(&history(root)?)
 }
 

@@ -162,6 +162,16 @@ pub fn load_hybrid_identity(root: &Path) -> Result<HybridKeyPair> {
     pair
 }
 
+/// The identity as a hybrid key pair, creating a v2 identity if there is none.
+pub fn get_or_create_hybrid_identity(root: &Path) -> Result<HybridKeyPair> {
+    let id_path = root.join(".protovcs/identity.key");
+    if !id_path.exists() {
+        let file = HybridKeyPair::generate()?.to_key_file()?;
+        write_identity_key(&id_path, &file)?;
+    }
+    load_hybrid_identity(root)
+}
+
 /// Result of `proto migrate` for the identity key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IdentityUpgrade {

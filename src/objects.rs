@@ -1,7 +1,9 @@
 //! Objects are stored as zlib(`<type> <length>\0<content>`). The ID is the
 //! SHA-256 of the bytes before compression, so it covers type and length.
 use anyhow::{bail, Context, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -609,7 +611,42 @@ impl Person {
     }
 }
 
+use crate::members::PqBinding;
+use crate::hybrid::{
+    DOMAIN_COMMIT, HybridKeyPair, MLDSA65_PUBLIC_LEN, MLDSA65_SIG_LEN, TAG_MLDSA65, decode_tagged,
+    encode_tagged, verify_mldsa65,
+};
+
+/// What a commit's signatures prove about its committer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Assurance {
+    /// Ed25519 only. Commits made before hybrid signatures.
+    Classical,
+    /// Hybrid, and the ML-DSA-65 key is the one registered for this member in the member list.
+    HybridBound,
+    /// Hybrid, but the ML-DSA-65 key is not registered. The committer chose it, so it gives no post-quantum protection.
+    HybridUnbound,
+}
+
+impl Assurance {
+    pub fn label(self) -> &'static str {
+        match self {
+            Assurance::Classical => "classical (Ed25519 only)",
+            Assurance::HybridBound => "hybrid (Ed25519 + ML-DSA-65, key registered in the member list)",
+            Assurance::HybridUnbound => {
+                "hybrid, but the ML-DSA-65 key is NOT registered: it is self-chosen and gives no post-quantum protection"
+            }
+        }
+    }
+}
+
+/// SHA-256 of an ML-DSA-65 public key, as 64 lowercase hex characters.
+fn fingerprint_of(public: &[u8]) -> String {
+    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public))
+}
+
 /// A commit links a snapshot to its history. The committer signs it.
+/// Hybrid commits add an ML-DSA-65 signature and the committer's key fingerprint.
 #[derive(Debug, Clone, Serialize)]
 pub struct Commit {
     pub tree: String,
@@ -618,6 +655,12 @@ pub struct Commit {
     pub committer: Person,
     pub message: String,
     pub signature: String,
+    /// Hybrid commits only: SHA-256 of the committer's ML-DSA-65 public key.
+    pub pq_key_id: Option<String>,
+    /// Hybrid commits only: the ML-DSA-65 key, `mldsa65:<base64>`. Omitted for registered members.
+    pub pq_key: Option<String>,
+    /// Hybrid commits only: the ML-DSA-65 signature over the same bytes as the Ed25519 signature.
+    pub pq_signature: Option<String>,
 }
 
 impl Commit {
@@ -631,30 +674,53 @@ impl Commit {
         text
     }
 
+    /// What a hybrid commit's signatures cover, without the domain tag.
+    fn hybrid_payload(&self) -> Vec<u8> {
+        let mut text = self.headers();
+        if let Some(id) = &self.pq_key_id {
+            text.push_str(&format!("pq-key-id {}\n", id));
+        }
+        if let Some(key) = &self.pq_key {
+            text.push_str(&format!("pq-key {}\n", key));
+        }
+        text.push('\n');
+        text.push_str(&self.message);
+        text.into_bytes()
+    }
+
     pub(crate) fn signing_bytes(&self) -> Vec<u8> {
-        format!(
-            "PROTOVCS:COMMIT:v2\0{}\n{}",
-            self.headers(),
-            self.message
-        )
-        .into_bytes()
+        match self.pq_key_id {
+            None => format!("PROTOVCS:COMMIT:v2\0{}\n{}", self.headers(), self.message).into_bytes(),
+            Some(_) => {
+                let mut bytes = DOMAIN_COMMIT.as_bytes().to_vec();
+                bytes.push(0);
+                bytes.extend(self.hybrid_payload());
+                bytes
+            }
+        }
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        format!(
-            "{}signature {}\n\n{}",
-            self.headers(),
-            self.signature,
-            self.message
-        )
-        .into_bytes()
+        let mut text = format!("{}signature {}\n", self.headers(), self.signature);
+        if let Some(id) = &self.pq_key_id {
+            text.push_str(&format!("pq-key-id {}\n", id));
+        }
+        if let Some(key) = &self.pq_key {
+            text.push_str(&format!("pq-key {}\n", key));
+        }
+        if let Some(sig) = &self.pq_signature {
+            text.push_str(&format!("pq-signature {}\n", sig));
+        }
+        text.push('\n');
+        text.push_str(&self.message);
+        text.into_bytes()
     }
 
     /// Parse a commit, accepting only the exact form `encode` writes.
     pub(crate) fn parse(content: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(content).context("commit is not UTF-8")?;
         let (headers, message) = text.split_once("\n\n").context("no message")?;
-        let mut lines = headers.lines().peekable();
+        let mut lines = headers.lines();
         let mut field = |name: &str| {
             lines
                 .next()
@@ -672,6 +738,18 @@ impl Commit {
         let author = Person::parse(line.strip_prefix("author ").context("missing author")?)?;
         let committer = Person::parse(&field("committer ")?)?;
         let signature = field("signature ")?;
+        let (mut pq_key_id, mut pq_key, mut pq_signature) = (None, None, None);
+        for line in lines {
+            if let Some(v) = line.strip_prefix("pq-key-id ") {
+                pq_key_id = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("pq-key ") {
+                pq_key = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("pq-signature ") {
+                pq_signature = Some(v.to_string());
+            } else {
+                bail!("unexpected line in commit header");
+            }
+        }
         let commit = Commit {
             tree,
             parents,
@@ -679,6 +757,9 @@ impl Commit {
             committer,
             message: message.to_string(),
             signature,
+            pq_key_id,
+            pq_key,
+            pq_signature,
         };
         if commit.encode() != content {
             bail!("commit is not in canonical form");
@@ -686,8 +767,8 @@ impl Commit {
         Ok(commit)
     }
 
-    /// Create a commit signed by the committer. An author key, if present,
-    /// must be the signer's own, so nobody can attribute work to another key.
+    /// A classical commit, for tests and for history that predates hybrid signatures.
+    #[cfg(test)]
     pub fn create_signed(
         tree: String,
         parents: Vec<String>,
@@ -703,9 +784,46 @@ impl Commit {
             committer,
             message,
             signature: String::new(),
+            pq_key_id: None,
+            pq_key: None,
+            pq_signature: None,
         };
         commit.signature = hex::encode(signing_key.sign(&commit.signing_bytes()).to_bytes());
-        commit.verify_signature()?;
+        commit.verify_with(&std::collections::BTreeMap::new())?;
+        Ok(commit)
+    }
+
+    /// A hybrid commit signed by the committer's identity. A registered member's ML-DSA-65 key
+    /// is left out, because verifiers look it up. Any other key is included and reported as unbound.
+    pub fn create_hybrid(
+        tree: String,
+        parents: Vec<String>,
+        author: Person,
+        committer: Person,
+        pair: &HybridKeyPair,
+        bindings: &std::collections::BTreeMap<String, PqBinding>,
+        message: String,
+    ) -> Result<Self> {
+        let ed_hex = hex::encode(pair.public().ed);
+        let public = pair.public().pq;
+        if bindings.get(&ed_hex).is_some_and(|registered| registered.public != public) {
+            bail!("Your ML-DSA-65 key does not match the one registered in the member list");
+        }
+        let mut commit = Commit {
+            tree,
+            parents,
+            author,
+            committer,
+            message,
+            signature: String::new(),
+            pq_key_id: Some(fingerprint_of(&public)),
+            pq_key: (!bindings.contains_key(&ed_hex)).then(|| encode_tagged(TAG_MLDSA65, &public)),
+            pq_signature: None,
+        };
+        let sig = pair.sign(DOMAIN_COMMIT, &commit.hybrid_payload())?;
+        commit.signature = hex::encode(sig.ed);
+        commit.pq_signature = Some(encode_tagged(TAG_MLDSA65, &sig.pq));
+        commit.verify_with(bindings)?;
         Ok(commit)
     }
 
@@ -727,7 +845,11 @@ impl Commit {
         Self::create_signed(tree, parents, person.clone(), person, key, message)
     }
 
-    pub fn verify_signature(&self) -> Result<()> {
+    /// Verify the committer's signatures. `bindings` are the ML-DSA-65 keys registered in the member list.
+    pub fn verify_with(
+        &self,
+        bindings: &std::collections::BTreeMap<String, PqBinding>,
+    ) -> Result<Assurance> {
         for id in std::iter::once(&self.tree).chain(&self.parents) {
             if normalize_hash(id)? != *id {
                 bail!("Object IDs in commits must be lowercase");
@@ -750,9 +872,59 @@ impl Commit {
         let signature: [u8; 64] = hex::decode(&self.signature)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
+        let registered = bindings.get(key);
+
+        if self.pq_key_id.is_none() {
+            if self.pq_key.is_some() || self.pq_signature.is_some() {
+                bail!("Classical commit carries PQ fields");
+            }
+            // Commits made before the member registered a key stay valid. Newer classical commits are refused.
+            if registered.is_some_and(|binding| self.committer.time >= binding.since) {
+                bail!("This member registered a PQ key before this commit, so it must be hybrid");
+            }
+            VerifyingKey::from_bytes(&bytes)?
+                .verify_strict(&self.signing_bytes(), &Signature::from_bytes(&signature))
+                .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
+            return Ok(Assurance::Classical);
+        }
+
+        let id = self.pq_key_id.as_deref().unwrap_or_default();
+        let public = match registered {
+            Some(binding) => {
+                let registered = &binding.public;
+                if let Some(text) = &self.pq_key
+                    && decode_tagged(TAG_MLDSA65, text, MLDSA65_PUBLIC_LEN)? != *registered
+                {
+                    bail!("PQ key does not match the one registered for this member");
+                }
+                registered.clone()
+            }
+            None => {
+                let text = self
+                    .pq_key
+                    .as_deref()
+                    .context("A hybrid commit from an unregistered key must include its PQ key")?;
+                decode_tagged(TAG_MLDSA65, text, MLDSA65_PUBLIC_LEN)?
+            }
+        };
+        if fingerprint_of(&public) != id {
+            bail!("PQ key does not match its fingerprint");
+        }
         VerifyingKey::from_bytes(&bytes)?
             .verify_strict(&self.signing_bytes(), &Signature::from_bytes(&signature))
-            .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))
+            .map_err(|_| anyhow::anyhow!("Commit signature verification failed"))?;
+        let pq_sig = decode_tagged(
+            TAG_MLDSA65,
+            self.pq_signature.as_deref().context("Hybrid commit has no PQ signature")?,
+            MLDSA65_SIG_LEN,
+        )?;
+        verify_mldsa65(&public, &self.signing_bytes(), &pq_sig)
+            .context("Commit PQ signature verification failed")?;
+        Ok(if registered.is_some() {
+            Assurance::HybridBound
+        } else {
+            Assurance::HybridUnbound
+        })
     }
 
     #[cfg(test)]
@@ -761,25 +933,30 @@ impl Commit {
     }
 
     pub fn store(&self, root: &Path) -> Result<String> {
-        self.verify_signature()?;
+        self.verify_with(&crate::members::pq_bindings(root)?)?;
         write_object(root, Kind::Commit, &self.encode())
     }
 }
 
-/// Parse commit content received from elsewhere and check its signature.
-pub fn parse_commit(content: &[u8]) -> Result<Commit> {
+/// Parse commit content received from elsewhere and check its signatures.
+pub fn parse_commit(root: &Path, content: &[u8]) -> Result<Commit> {
     let commit = Commit::parse(content)?;
-    commit.verify_signature()?;
+    commit.verify_with(&crate::members::pq_bindings(root)?)?;
     Ok(commit)
 }
 
-/// Load a commit, checking its ID and signature.
+/// Load a commit, checking its ID and signatures.
 pub fn read_verified_commit(root: &Path, hash: &str) -> Result<Commit> {
+    read_verified_commit_assured(root, hash).map(|(commit, _)| commit)
+}
+
+/// Like `read_verified_commit`, also returning what the signatures prove about the committer.
+pub fn read_verified_commit_assured(root: &Path, hash: &str) -> Result<(Commit, Assurance)> {
     let content = read_typed(root, hash, Kind::Commit)?;
     let commit =
         Commit::parse(&content).with_context(|| format!("Corrupt commit object {}", hash))?;
-    commit.verify_signature()?;
-    Ok(commit)
+    let assurance = commit.verify_with(&crate::members::pq_bindings(root)?)?;
+    Ok((commit, assurance))
 }
 
 #[cfg(test)]
@@ -988,5 +1165,151 @@ mod tests {
         assert!(read_verified_commit(&dir, &commit_hash).is_err());
         assert!(read_verified_tree(&dir, &tree_hash).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod hybrid_commit_tests {
+    use super::*;
+    use crate::hybrid::{DOMAIN_COMMIT, TAG_MLDSA65, encode_tagged};
+    use std::collections::BTreeMap;
+
+    fn pair(ed: u8, pq: u8) -> HybridKeyPair {
+        HybridKeyPair::from_seeds(&[ed; 32], &[pq; 32]).unwrap()
+    }
+
+    fn person(pair: &HybridKeyPair) -> Person {
+        Person {
+            name: "T".into(),
+            email: "t@example.com".into(),
+            key: Some(hex::encode(pair.public().ed)),
+            time: 1,
+            offset: 0,
+        }
+    }
+
+    fn hybrid(pair: &HybridKeyPair, bindings: &BTreeMap<String, PqBinding>) -> Commit {
+        Commit::create_hybrid(
+            object_id(Kind::Tree, b"tree"),
+            vec![],
+            person(pair),
+            person(pair),
+            pair,
+            bindings,
+            "message".into(),
+        )
+        .unwrap()
+    }
+
+    fn registry(pair: &HybridKeyPair) -> BTreeMap<String, PqBinding> {
+        BTreeMap::from([(
+            hex::encode(pair.public().ed),
+            PqBinding { public: pair.public().pq, since: 0 },
+        )])
+    }
+
+    #[test]
+    fn unregistered_hybrid_commit_round_trips_and_is_unbound() {
+        let p = pair(1, 2);
+        let none = BTreeMap::new();
+        let c = hybrid(&p, &none);
+        let text = c.encode();
+        let parsed = Commit::parse(&text).unwrap();
+        assert_eq!(parsed.encode(), text);
+        assert_eq!(parsed.verify_with(&none).unwrap(), Assurance::HybridUnbound);
+    }
+
+    #[test]
+    fn registered_member_commit_omits_its_key_and_is_bound() {
+        let p = pair(1, 2);
+        let b = registry(&p);
+        let c = hybrid(&p, &b);
+        assert!(c.pq_key.is_none());
+        assert_eq!(c.verify_with(&b).unwrap(), Assurance::HybridBound);
+    }
+
+    #[test]
+    fn forged_pq_signature_is_rejected() {
+        let p = pair(1, 2);
+        let none = BTreeMap::new();
+        let mut c = hybrid(&p, &none);
+        let other = pair(1, 9).sign(DOMAIN_COMMIT, &c.hybrid_payload()).unwrap();
+        c.pq_signature = Some(encode_tagged(TAG_MLDSA65, &other.pq));
+        assert!(c.verify_with(&none).is_err());
+    }
+
+    #[test]
+    fn member_commit_with_a_different_registered_key_is_rejected() {
+        let p = pair(1, 2);
+        let none = BTreeMap::new();
+        let c = hybrid(&p, &none);
+        assert!(c.verify_with(&registry(&pair(1, 9))).is_err());
+    }
+
+    #[test]
+    fn classical_commit_from_a_registered_member_is_rejected() {
+        let p = pair(1, 2);
+        let classical = Commit::create_signed(
+            object_id(Kind::Tree, b"tree"),
+            vec![],
+            person(&p),
+            person(&p),
+            &SigningKey::from_bytes(&[1u8; 32]),
+            "message".into(),
+        )
+        .unwrap();
+        assert!(classical.verify_with(&registry(&p)).is_err());
+        assert_eq!(classical.verify_with(&BTreeMap::new()).unwrap(), Assurance::Classical);
+    }
+
+    #[test]
+    fn tampering_with_the_message_or_fingerprint_is_rejected() {
+        let p = pair(1, 2);
+        let none = BTreeMap::new();
+        let mut changed = hybrid(&p, &none);
+        changed.message = "changed".into();
+        assert!(changed.verify_with(&none).is_err());
+
+        let mut wrong_id = hybrid(&p, &none);
+        wrong_id.pq_key_id = Some("0".repeat(64));
+        assert!(wrong_id.verify_with(&none).is_err());
+    }
+
+    #[test]
+    fn classical_commit_from_before_registration_is_still_valid() {
+        let p = pair(1, 2);
+        let classical = Commit::create_signed(
+            object_id(Kind::Tree, b"tree"),
+            vec![],
+            person(&p),
+            person(&p),
+            &SigningKey::from_bytes(&[1u8; 32]),
+            "message".into(),
+        )
+        .unwrap();
+        // the commit's time is 1; the key was registered later, at time 100
+        let later = BTreeMap::from([(
+            hex::encode(p.public().ed),
+            PqBinding { public: p.public().pq, since: 100 },
+        )]);
+        assert_eq!(classical.verify_with(&later).unwrap(), Assurance::Classical);
+    }
+
+    #[test]
+    fn pq_fields_on_a_classical_commit_are_rejected() {
+        let p = pair(1, 2);
+        let mut classical = Commit::create_signed(
+            object_id(Kind::Tree, b"tree"),
+            vec![],
+            person(&p),
+            person(&p),
+            &SigningKey::from_bytes(&[1u8; 32]),
+            "message".into(),
+        )
+        .unwrap();
+        classical.pq_signature = Some("mldsa65:AAAA".into());
+        assert!(classical.verify_with(&BTreeMap::new()).is_err());
     }
 }

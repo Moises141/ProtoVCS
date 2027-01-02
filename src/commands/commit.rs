@@ -12,7 +12,6 @@ use crate::identity;
 use crate::objects::Commit;
 use crate::objects::Index;
 use crate::objects::Tree;
-use crate::objects::read_verified_commit;
 use crate::objects::read_verified_tree;
 use crate::objects::resolve_head;
 use crate::repo::find_repo_root;
@@ -60,12 +59,12 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
     println!("Created tree {}", tree_hash);
 
     // Get identity and sign the commit payload
-    let id = identity::get_or_create_identity(&root)?;
+    let pair = identity::get_or_create_hybrid_identity(&root)?;
     let now = Local::now();
     let me = Person {
         name,
         email,
-        key: Some(hex::encode(id.verifying_key().to_bytes())),
+        key: Some(hex::encode(pair.public().ed)),
         time: now.timestamp(),
         offset: now.offset().local_minus_utc() / 60,
     };
@@ -76,7 +75,8 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
     parents.extend(merging.map(|m| m.theirs));
 
     // Create and store commit
-    let commit = Commit::create_signed(tree_hash, parents, me.clone(), me, &id, message.clone())?;
+    let bindings = crate::members::pq_bindings(&root)?;
+    let commit = Commit::create_hybrid(tree_hash, parents, me.clone(), me, &pair, &bindings, message.clone())?;
 
     let commit_hash = commit.store(&root)?;
     println!("Created commit {}", commit_hash);
@@ -110,7 +110,7 @@ pub(crate) fn cmd_commit(message: String) -> Result<()> {
 
 pub(crate) fn cmd_verify(root: &Path, commit_hash: &str, format: Format) -> Result<()> {
     let commit_hash = &resolve_id(root, commit_hash, Some(Kind::Commit))?;
-    let commit = read_verified_commit(root, commit_hash)
+    let (commit, assurance) = crate::objects::read_verified_commit_assured(root, commit_hash)
         .with_context(|| format!("Failed to load or verify commit {}", commit_hash))?;
 
     // Signature already verified by read_verified_commit
@@ -134,18 +134,21 @@ pub(crate) fn cmd_verify(root: &Path, commit_hash: &str, format: Format) -> Resu
             "commit": commit_hash,
             "signer": signer,
             "author_proven": author_proven,
+            "assurance": assurance.label(),
             "tree": commit.tree,
             "files": files,
         }))?,
         Format::Markdown => println!(
-            "## Commit is valid\n\n- Commit: {}\n- Signer: {}\n- Author proven by key: {}\n- Files checked: {}",
+            "## Commit is valid\n\n- Commit: {}\n- Signer: {}\n- Author proven by key: {}\n- Key status: {}\n- Files checked: {}",
             output::code(commit_hash),
             output::code(signer),
             author_proven,
+            assurance.label(),
             files.len()
         ),
         Format::Text => {
             println!("Signature valid for key {}", signer);
+            println!("Key status: {}", assurance.label());
             if !author_proven {
                 println!("The author has no key: authorship is the signer's claim.");
             }

@@ -10,7 +10,6 @@ use crate::config;
 use crate::display::safe_line;
 use crate::fsutil::{safe_repo_path, write_file_atomic};
 use crate::linemerge::{self, has_markers};
-use crate::identity::get_or_create_identity;
 use crate::objects::{
     hash_file, read_blob, read_verified_commit, read_verified_tree, resolve_head, resolve_id,
     set_executable, validate_branch_name, write_object, Commit, Index, Kind, Person, Tree,
@@ -312,21 +311,23 @@ pub fn run(root: &Path, target: Option<String>, approved: bool) -> Result<()> {
     let (Some(name), Some(email)) = (settings.user_name, settings.user_email) else {
         bail!("Set user.name and user.email with `config` first");
     };
-    let key = get_or_create_identity(root)?;
+    let pair = crate::identity::get_or_create_hybrid_identity(root)?;
     let now = Local::now();
     let me = Person {
         name,
         email,
-        key: Some(hex::encode(key.verifying_key().to_bytes())),
+        key: Some(hex::encode(pair.public().ed)),
         time: now.timestamp(),
         offset: now.offset().local_minus_utc() / 60,
     };
-    let commit = Commit::create_signed(
+    let bindings = crate::members::pq_bindings(root)?;
+    let commit = Commit::create_hybrid(
         tree.store(root)?,
         vec![ours.clone(), theirs.clone()],
         me.clone(),
         me,
-        &key,
+        &pair,
+        &bindings,
         format!("Merge {label} into {branch}"),
     )?;
     let id = commit.store(root)?;

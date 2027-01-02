@@ -529,7 +529,7 @@ impl Intake<'_> {
             let commit = if self.stored(&id)? {
                 read_verified_commit(self.root, &id)?
             } else {
-                parse_commit(self.incoming_bytes(&id, Kind::Commit)?)?
+                parse_commit(self.root, self.incoming_bytes(&id, Kind::Commit)?)?
             };
             self.check_tree(&commit.tree, 0)?;
             stack.extend(commit.parents);
@@ -567,7 +567,7 @@ impl Intake<'_> {
                 write_object(self.root, Kind::Commit, &content)?;
             } else if seen.insert(id.clone()) && !self.stored(&id)? {
                 let content = self.incoming_bytes(&id, Kind::Commit)?.to_vec();
-                let commit = parse_commit(&content)?;
+                let commit = parse_commit(self.root, &content)?;
                 self.write_tree(&commit.tree, 0)?;
                 stack.push((id, Some(content)));
                 stack.extend(commit.parents.into_iter().map(|p| (p, None)));

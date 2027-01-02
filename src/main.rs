@@ -17,8 +17,6 @@ mod output;
 mod proposals;
 mod remote;
 mod server;
-#[cfg(test)]
-mod pq_prototype;
 mod repo;
 mod secrets;
 mod status;
