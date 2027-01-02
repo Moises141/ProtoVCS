@@ -3,6 +3,12 @@
 - `serve` can speak HTTPS with `--tls-cert` and `--tls-key`.
 - **Breaking:** plain HTTP on a non-loopback address now needs `--allow-http`.
 - `--trusted-proxy` rate-limits by the real client behind a reverse proxy.
+- **Breaking:** repositories are format 3. Run `proto migrate` on existing repositories. Older binaries cannot open them.
+- `identity.key` v2 holds the Ed25519 seed and a full ML-DSA-65 keypair, with a SHA-256 checksum. Legacy 32-byte keys are upgraded in place by `proto migrate`, and the Ed25519 identity is unchanged.
+- New commits are hybrid: signed with Ed25519 and ML-DSA-65 (`PROTOVCS:COMMIT:v3`). Classical commits still verify.
+- `proto members upgrade` registers a Gate's ML-DSA-65 key in the member list. One key per member; rotation is not supported yet.
+- `proto verify` reports each commit's key status. A key that is not registered in the member list is labelled unbound: it is self-chosen and gives no post-quantum protection.
+- Limitation: a classical commit from a registered member is refused only when its own timestamp is after the registration. This stops accidental post-registration classical commits. It does not stop an attacker who holds the Ed25519 key from forging an older timestamp.
 
 This supersedes the 0.1.0-beta.1 note that the server speaks only plain HTTP: `serve` now runs HTTPS with `--tls-cert` and `--tls-key`.
 

@@ -82,6 +82,11 @@ Goal: Alice commits, Bob approves as a Gate, `main` moves, and an unapproved com
 
 ## Later
 
+- [ ] Hybrid signatures: commits (done), votes
+- [ ] Hybrid signatures: member-list upgrade records (done), Gate-majority key rotation
+- [ ] Hybrid signatures: server `PUSH`/`MERGE` auth
+- [ ] Downgrade defence by DAG ancestry: reject a classical commit by member M if it descends from any hybrid commit by M. This replaces the timestamp check, which an attacker can forge.
+- [ ] Cache the parsed member state, keyed by the member-list head, to avoid reloading history per commit
 - [ ] Peer discovery and replication between nodes
 - [ ] Garbage collection
 - [ ] Optional privacy transport
