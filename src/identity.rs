@@ -1,7 +1,7 @@
 use anyhow::Result;
 #[cfg(windows)]
 use anyhow::Context;
-use crate::hybrid::{ED25519_SEED_LEN, HybridKeyPair, KEY_FILE_LEN};
+use crate::hybrid::{ED25519_SEED_LEN, HybridKeyPair, KEY_FILE_LEN, TAG_MLDSA65, encode_tagged};
 use ed25519_dalek::SigningKey;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -170,6 +170,33 @@ pub fn get_or_create_hybrid_identity(root: &Path) -> Result<HybridKeyPair> {
         write_identity_key(&id_path, &file)?;
     }
     load_hybrid_identity(root)
+}
+
+/// Stage a rotated key beside the identity. It replaces identity.key only when the rotation is applied.
+pub fn stage_next_identity(root: &Path, next: &HybridKeyPair) -> Result<()> {
+    let file = next.to_key_file()?;
+    replace_identity_key(&root.join(".protovcs/identity.key.next"), &file)
+}
+
+/// If the staged key is the one the member list now records, make it the identity.
+pub fn promote_staged_identity(root: &Path, expected_pq_key: &str) -> Result<bool> {
+    let staged = root.join(".protovcs/identity.key.next");
+    if !staged.exists() {
+        return Ok(false);
+    }
+    let mut bytes = fs::read(&staged)?;
+    let pair = HybridKeyPair::from_key_file(&bytes);
+    bytes.zeroize();
+    let pair = pair?;
+    if encode_tagged(TAG_MLDSA65, &pair.public().pq) != expected_pq_key {
+        return Ok(false);
+    }
+    let mut bytes = fs::read(&staged)?;
+    let installed = replace_identity_key(&root.join(".protovcs/identity.key"), &bytes);
+    bytes.zeroize();
+    installed?;
+    fs::remove_file(&staged)?;
+    Ok(true)
 }
 
 /// Result of `proto migrate` for the identity key.

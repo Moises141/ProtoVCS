@@ -15,7 +15,10 @@
 
 use crate::display::safe_line;
 use crate::fsutil::write_file_atomic;
-use crate::identity::{get_or_create_identity, load_hybrid_identity};
+use crate::identity::{
+    get_or_create_identity, load_hybrid_identity, promote_staged_identity, stage_next_identity,
+};
+use zeroize::Zeroize;
 use crate::hybrid::{
     DOMAIN_MEMBERS, HybridKeyPair, MLDSA65_PUBLIC_LEN, MLDSA65_SIG_LEN, TAG_MLDSA65,
     decode_tagged, encode_tagged, verify_mldsa65,
@@ -42,16 +45,18 @@ pub enum Action {
     Reset,
     Fork,
     Upgrade,
+    Rotate,
 }
 
 impl Action {
-    const ALL: [Action; 6] = [
+    const ALL: [Action; 7] = [
         Action::Genesis,
         Action::Change,
         Action::Handover,
         Action::Reset,
         Action::Fork,
         Action::Upgrade,
+        Action::Rotate,
     ];
 
     fn name(self) -> &'static str {
@@ -62,6 +67,7 @@ impl Action {
             Action::Reset => "reset",
             Action::Fork => "fork",
             Action::Upgrade => "upgrade",
+            Action::Rotate => "rotate",
         }
     }
 }
@@ -271,14 +277,14 @@ impl Record {
         if matches!(self.action, Action::Reset | Action::Fork) && self.reason.is_none() {
             bail!("A {} needs a reason", self.action.name());
         }
-        if self.action != Action::Upgrade && !self.pq_keys.is_empty() {
-            bail!("Only an upgrade record may carry PQ keys");
+        if !matches!(self.action, Action::Upgrade | Action::Rotate) && !self.pq_keys.is_empty() {
+            bail!("Only an upgrade or rotation record may carry PQ keys");
         }
         if !self.hybrid && !self.pq_signatures.is_empty() {
             bail!("PQ signatures need a hybrid record");
         }
-        if self.action == Action::Upgrade && !self.hybrid {
-            bail!("An upgrade must be a hybrid record");
+        if matches!(self.action, Action::Upgrade | Action::Rotate) && !self.hybrid {
+            bail!("Upgrade and rotation records must be hybrid");
         }
         if self.hybrid {
             let ed: BTreeSet<&str> = self.signatures.keys().map(String::as_str).collect();
@@ -338,7 +344,32 @@ impl Record {
                 }
             }
             Action::Upgrade => self.check_upgrade(previous, &signers)?,
+            Action::Rotate => self.check_rotate(previous, &signers)?,
             Action::Genesis | Action::Fork => {}
+        }
+        Ok(())
+    }
+
+    /// A rotation replaces one Gate's ML-DSA-65 key. The Gate signs with the new key, and a majority
+    /// of the Gates sign it. Nothing else may change.
+    fn check_rotate(&self, previous: &Record, signers: &BTreeSet<&str>) -> Result<()> {
+        if self.gates != previous.gates || self.host != previous.host {
+            bail!("A key rotation may not change the Gates or the Host");
+        }
+        if self.pq_keys.len() != 1 {
+            bail!("A rotation names exactly one member and one new PQ key");
+        }
+        let member = self.pq_keys.keys().next().context("A rotation needs a member")?.as_str();
+        if !previous.gates.contains(member) {
+            bail!("Only a Gate can rotate its key");
+        }
+        if !signers.contains(member) {
+            bail!("A rotation must be signed by the member with the new key");
+        }
+        let (voters, needed) = self.electorate(previous);
+        let votes = signers.iter().filter(|k| voters.contains(*k)).count();
+        if votes < needed {
+            bail!("Needs {} Gate signatures, has {}", needed, votes);
         }
         Ok(())
     }
@@ -381,50 +412,82 @@ pub struct PqBinding {
     pub since: i64,
 }
 
-/// The ML-DSA-65 key each member registered, from verified records. A member with two keys is an error.
-fn bindings_from(records: &[(String, Record)]) -> Result<BTreeMap<String, PqBinding>> {
-    let mut out = BTreeMap::new();
-    for (id, record) in records {
+/// Each member's ML-DSA-65 keys, oldest first. A rotation adds an entry; an upgrade is the first.
+pub type PqTimeline = BTreeMap<String, Vec<PqBinding>>;
+
+/// The key a member had at `time`: the latest binding that had taken effect by then.
+pub fn active_at<'a>(timeline: &'a PqTimeline, member: &str, time: i64) -> Option<&'a PqBinding> {
+    timeline.get(member)?.iter().rev().find(|b| b.since <= time)
+}
+
+/// Each member's ML-DSA-65 keys, from verified records. An upgrade may register a first key only,
+/// and a rotation must replace a registered key.
+fn bindings_from(records: &[(String, Record)]) -> Result<PqTimeline> {
+    let mut out: PqTimeline = BTreeMap::new();
+    for (id, record) in records.iter().rev() {
         for (member, pq_key) in &record.pq_keys {
             let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
-            let binding = PqBinding { public, since: record.time };
-            if out.insert(member.clone(), binding).is_some() {
-                bail!("Member {} has more than one PQ key (in {})", member, id);
+            let entries = out.entry(member.clone()).or_default();
+            match record.action {
+                Action::Upgrade if entries.is_empty() => {}
+                Action::Rotate if !entries.is_empty() => {}
+                Action::Upgrade => bail!("Member {} has more than one PQ key (in {})", member, id),
+                _ => bail!("Member {} rotates a key it never registered (in {})", member, id),
             }
+            entries.push(PqBinding { public, since: record.time });
         }
     }
     Ok(out)
 }
 
 /// Check the ML-DSA-65 signatures on hybrid records. `records` is newest first. A signer's key must
-/// have been registered by an upgrade record that is older than the record it signs.
+/// have been registered by an older record. A rotating member signs with the new key it names.
 fn verify_pq(records: &[(String, Record)]) -> Result<()> {
     let mut registry: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (id, record) in records.iter().rev() {
         if record.hybrid && record.action != Action::Upgrade {
             for (signer, sig_text) in &record.pq_signatures {
-                let public = registry.get(signer).with_context(|| {
-                    format!("{} has no PQ key registered before member list {}", signer, id)
-                })?;
+                let public = match (record.action, record.pq_keys.get(signer)) {
+                    (Action::Rotate, Some(new_key)) => decode_tagged(TAG_MLDSA65, new_key, MLDSA65_PUBLIC_LEN)?,
+                    _ => registry.get(signer).cloned().with_context(|| {
+                        format!("{} has no PQ key registered before member list {}", signer, id)
+                    })?,
+                };
                 let sig = decode_tagged(TAG_MLDSA65, sig_text, MLDSA65_SIG_LEN)?;
-                verify_mldsa65(public, &record.message(), &sig)
+                verify_mldsa65(&public, &record.message(), &sig)
                     .with_context(|| format!("Bad PQ signature in member list {}", id))?;
             }
         }
-        if record.action == Action::Upgrade {
-            for (member, pq_key) in &record.pq_keys {
-                let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
-                if registry.insert(member.clone(), public).is_some() {
-                    bail!("Member {} registers a second PQ key in {}", member, id);
+        match record.action {
+            Action::Upgrade => {
+                for (member, pq_key) in &record.pq_keys {
+                    let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
+                    if registry.insert(member.clone(), public).is_some() {
+                        bail!("Member {} registers a second PQ key in {}", member, id);
+                    }
                 }
             }
+            Action::Rotate => {
+                for (member, pq_key) in &record.pq_keys {
+                    let public = decode_tagged(TAG_MLDSA65, pq_key, MLDSA65_PUBLIC_LEN)?;
+                    match registry.get(member) {
+                        None => bail!("{} has no PQ key to rotate in {}", member, id),
+                        Some(current) if *current == public => {
+                            bail!("Rotation to the same PQ key in {}", id)
+                        }
+                        Some(_) => {}
+                    }
+                    registry.insert(member.clone(), public);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 
 /// The registered ML-DSA-65 key of every member in the current member list.
-pub fn pq_bindings(root: &Path) -> Result<BTreeMap<String, PqBinding>> {
+pub fn pq_bindings(root: &Path) -> Result<PqTimeline> {
     if read_ref(root, HEAD_FILE)?.is_none() {
         return Ok(BTreeMap::new());
     }
@@ -451,6 +514,36 @@ pub fn upgrade(root: &Path) -> Result<()> {
     record.check(Some(&previous))?;
     let id = store(root, &record)?;
     println!("Registered your ML-DSA-65 key. Member list: {}", id);
+    Ok(())
+}
+
+/// Draft a rotation to a fresh ML-DSA-65 key. The new key is staged, and becomes this identity's
+/// key only when the rotation is applied, so a draft that never goes through leaves nothing broken.
+pub fn rotate(root: &Path, output: PathBuf) -> Result<()> {
+    let (id, current) = history(root)?.remove(0);
+    let pair = load_hybrid_identity(root)?;
+    let me = hex::encode(pair.public().ed);
+    if !current.gates.contains(&me) {
+        bail!("Only a Gate can rotate its key");
+    }
+    if !pq_bindings(root)?.contains_key(&me) {
+        bail!("Register your ML-DSA-65 key first with `proto members upgrade`");
+    }
+    let mut seed = pair.ed25519_signing_key().to_bytes();
+    let next = HybridKeyPair::with_ed25519_seed(&seed);
+    seed.zeroize();
+    let next = next?;
+    stage_next_identity(root, &next)?;
+    let mut record = new_record(Some(id), Action::Rotate, current.host.clone());
+    record.gates = current.gates.clone();
+    record.hybrid = true;
+    record.decisions = decision_head(root)?;
+    record
+        .pq_keys
+        .insert(me, encode_tagged(TAG_MLDSA65, &next.public().pq));
+    record.sign_hybrid(&next)?;
+    fs::write(&output, record.encode())?;
+    println!("Rotation drafted. Gates sign it with `members sign`, then `members apply`. Your new key takes effect when it is applied.");
     Ok(())
 }
 
@@ -805,6 +898,10 @@ pub fn sign(root: &Path, file: &Path) -> Result<()> {
     if !current.gates.contains(&me) && record.host != me {
         bail!("Only a Gate or an incoming Host can sign this");
     }
+    if record.signatures.contains_key(&me) {
+        println!("You have already signed this.");
+        return Ok(());
+    }
     if let Some(pair) = hybrid_pair {
         record.sign_hybrid(&pair)?;
     } else if let Some(key) = classical_key {
@@ -822,6 +919,12 @@ pub fn apply(root: &Path, file: &Path) -> Result<()> {
         anyhow::bail!("main has moved since this proposal. Pull and propose it again.");
     }
     let id = store(root, &record)?;
+    if record.action == Action::Rotate
+        && let Some(expected) = record.pq_keys.values().next()
+        && promote_staged_identity(root, expected)?
+    {
+        println!("This identity now uses the rotated ML-DSA-65 key.");
+    }
     println!("Member list updated: {}", id);
     Ok(())
 }
@@ -1075,6 +1178,79 @@ mod tests {
         c.pq_signatures
             .insert(public_hex(&key(1)), "mldsa65:AAAA".into());
         assert!(c.check(Some(&g)).is_err());
+    }
+
+    /// A rotation of `member` to `new_pair`, signed by each (member, pair) in `signers`.
+    fn rotation(previous: &Record, member: u8, new_pair: &crate::hybrid::HybridKeyPair, signers: &[(u8, &crate::hybrid::HybridKeyPair)]) -> Record {
+        let mut r = new_record(Some("0".repeat(64)), Action::Rotate, previous.host.clone());
+        r.gates = previous.gates.clone();
+        r.hybrid = true;
+        r.pq_keys
+            .insert(public_hex(&key(member)), encode_tagged(TAG_MLDSA65, &new_pair.public().pq));
+        for (_, pair) in signers {
+            r.sign_hybrid(pair).unwrap();
+        }
+        r
+    }
+
+    fn three_gates() -> (Record, Record, Record, Record) {
+        let g = record(Action::Genesis, &[1, 2, 3], &[1]);
+        let u1 = upgrade_for(&g, 1, &pair(1, 77));
+        let u2 = upgrade_for(&g, 2, &pair(2, 78));
+        let u3 = upgrade_for(&g, 3, &pair(3, 79));
+        (g, u1, u2, u3)
+    }
+
+    #[test]
+    fn rotation_signed_by_the_member_and_a_majority_verifies() {
+        let (g, u1, u2, u3) = three_gates();
+        let rot = rotation(&u3, 1, &pair(1, 80), &[(1, &pair(1, 80)), (2, &pair(2, 78))]);
+        rot.check(Some(&u3)).unwrap();
+        verify_pq(&newest_first(&[g, u1, u2, u3, rot])).unwrap();
+    }
+
+    #[test]
+    fn rotation_without_a_majority_is_rejected() {
+        let (_, _, _, u3) = three_gates();
+        let rot = rotation(&u3, 1, &pair(1, 80), &[(1, &pair(1, 80))]);
+        assert!(rot.check(Some(&u3)).is_err());
+    }
+
+    #[test]
+    fn rotation_must_be_signed_by_the_member_with_the_new_key() {
+        let (_, _, _, u3) = three_gates();
+        let rot = rotation(&u3, 1, &pair(1, 80), &[(2, &pair(2, 78)), (3, &pair(3, 79))]);
+        assert!(rot.check(Some(&u3)).is_err());
+    }
+
+    #[test]
+    fn rotation_signed_with_the_old_key_is_rejected() {
+        let (g, u1, u2, u3) = three_gates();
+        let rot = rotation(&u3, 1, &pair(1, 80), &[(1, &pair(1, 77)), (2, &pair(2, 78))]);
+        assert!(verify_pq(&newest_first(&[g, u1, u2, u3, rot])).is_err());
+    }
+
+    #[test]
+    fn rotation_to_the_same_key_or_of_an_unregistered_member_is_rejected() {
+        let (g, u1, u2, u3) = three_gates();
+        let same = rotation(&u3, 1, &pair(1, 77), &[(1, &pair(1, 77)), (2, &pair(2, 78))]);
+        assert!(verify_pq(&newest_first(&[g.clone(), u1.clone(), u2.clone(), u3.clone(), same])).is_err());
+        let unregistered = rotation(&g, 2, &pair(2, 81), &[(2, &pair(2, 81)), (1, &pair(1, 77))]);
+        assert!(verify_pq(&newest_first(&[g, unregistered])).is_err());
+    }
+
+    #[test]
+    fn key_at_a_time_follows_the_rotation_timeline() {
+        let (g, mut u1, u2, u3) = three_gates();
+        u1.time = 10;
+        let mut rot = rotation(&u3, 1, &pair(1, 80), &[(1, &pair(1, 80)), (2, &pair(2, 78))]);
+        rot.time = 20;
+        let timeline = bindings_from(&newest_first(&[g, u1, u2, u3, rot])).unwrap();
+        let old = pair(1, 77).public().pq;
+        let new = pair(1, 80).public().pq;
+        assert_eq!(active_at(&timeline, &public_hex(&key(1)), 5), None);
+        assert_eq!(active_at(&timeline, &public_hex(&key(1)), 15).unwrap().public, old);
+        assert_eq!(active_at(&timeline, &public_hex(&key(1)), 25).unwrap().public, new);
     }
 
     #[test]

@@ -945,6 +945,34 @@ fn unregistered_identity_cannot_sign_a_hybrid_draft() {
 }
 
 #[test]
+fn key_rotation_keeps_old_commits_verifiable() {
+    let repo = TempRepo::new("rotate");
+    repo.init();
+    repo.run_ok(&["members", "init"]);
+    repo.run_ok(&["members", "upgrade"]);
+    repo.write("a.txt", b"a");
+    repo.run_ok(&["add", "a.txt"]);
+    repo.run_ok(&["commit", "-m", "before rotation"]);
+    let before = branch_tip(&repo, "main");
+    // commit and rotation times have one-second resolution; keep them apart
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    let draft = repo.path().join("rotate.txt");
+    let draft = draft.to_str().expect("utf-8 path").to_string();
+    repo.run_ok(&["members", "rotate", "-o", &draft]);
+    repo.run_ok(&["members", "sign", &draft]);
+    let applied = repo.run_ok(&["members", "apply", &draft]);
+    assert!(applied.contains("rotated ML-DSA-65 key"), "{applied}");
+
+    repo.write("b.txt", b"b");
+    repo.run_ok(&["add", "b.txt"]);
+    repo.run_ok(&["commit", "-m", "after rotation"]);
+    let after = branch_tip(&repo, "main");
+    assert!(repo.run_ok(&["verify", &before]).contains("key registered"));
+    assert!(repo.run_ok(&["verify", &after]).contains("key registered"));
+}
+
+#[test]
 fn migrate_upgrades_format_1() {
     let repo = TempRepo::new("migrate");
     repo.init();

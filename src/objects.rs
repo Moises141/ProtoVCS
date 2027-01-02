@@ -611,7 +611,7 @@ impl Person {
     }
 }
 
-use crate::members::PqBinding;
+use crate::members::{PqTimeline, active_at};
 use crate::hybrid::{
     DOMAIN_COMMIT, HybridKeyPair, MLDSA65_PUBLIC_LEN, MLDSA65_SIG_LEN, TAG_MLDSA65, decode_tagged,
     encode_tagged, verify_mldsa65,
@@ -801,12 +801,13 @@ impl Commit {
         author: Person,
         committer: Person,
         pair: &HybridKeyPair,
-        bindings: &std::collections::BTreeMap<String, PqBinding>,
+        bindings: &PqTimeline,
         message: String,
     ) -> Result<Self> {
         let ed_hex = hex::encode(pair.public().ed);
         let public = pair.public().pq;
-        if bindings.get(&ed_hex).is_some_and(|registered| registered.public != public) {
+        let registered = active_at(bindings, &ed_hex, committer.time);
+        if registered.is_some_and(|binding| binding.public != public) {
             bail!("Your ML-DSA-65 key does not match the one registered in the member list");
         }
         let mut commit = Commit {
@@ -817,7 +818,7 @@ impl Commit {
             message,
             signature: String::new(),
             pq_key_id: Some(fingerprint_of(&public)),
-            pq_key: (!bindings.contains_key(&ed_hex)).then(|| encode_tagged(TAG_MLDSA65, &public)),
+            pq_key: registered.is_none().then(|| encode_tagged(TAG_MLDSA65, &public)),
             pq_signature: None,
         };
         let sig = pair.sign(DOMAIN_COMMIT, &commit.hybrid_payload())?;
@@ -846,10 +847,7 @@ impl Commit {
     }
 
     /// Verify the committer's signatures. `bindings` are the ML-DSA-65 keys registered in the member list.
-    pub fn verify_with(
-        &self,
-        bindings: &std::collections::BTreeMap<String, PqBinding>,
-    ) -> Result<Assurance> {
+    pub fn verify_with(&self, bindings: &PqTimeline) -> Result<Assurance> {
         for id in std::iter::once(&self.tree).chain(&self.parents) {
             if normalize_hash(id)? != *id {
                 bail!("Object IDs in commits must be lowercase");
@@ -872,14 +870,14 @@ impl Commit {
         let signature: [u8; 64] = hex::decode(&self.signature)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("Commit signature must be 64 bytes"))?;
-        let registered = bindings.get(key);
+        let registered = active_at(bindings, key, self.committer.time);
 
         if self.pq_key_id.is_none() {
             if self.pq_key.is_some() || self.pq_signature.is_some() {
                 bail!("Classical commit carries PQ fields");
             }
             // Commits made before the member registered a key stay valid. Newer classical commits are refused.
-            if registered.is_some_and(|binding| self.committer.time >= binding.since) {
+            if registered.is_some() {
                 bail!("This member registered a PQ key before this commit, so it must be hybrid");
             }
             VerifyingKey::from_bytes(&bytes)?
@@ -1174,6 +1172,7 @@ mod tests {
 mod hybrid_commit_tests {
     use super::*;
     use crate::hybrid::{DOMAIN_COMMIT, TAG_MLDSA65, encode_tagged};
+    use crate::members::PqBinding;
     use std::collections::BTreeMap;
 
     fn pair(ed: u8, pq: u8) -> HybridKeyPair {
@@ -1190,7 +1189,7 @@ mod hybrid_commit_tests {
         }
     }
 
-    fn hybrid(pair: &HybridKeyPair, bindings: &BTreeMap<String, PqBinding>) -> Commit {
+    fn hybrid(pair: &HybridKeyPair, bindings: &PqTimeline) -> Commit {
         Commit::create_hybrid(
             object_id(Kind::Tree, b"tree"),
             vec![],
@@ -1203,10 +1202,10 @@ mod hybrid_commit_tests {
         .unwrap()
     }
 
-    fn registry(pair: &HybridKeyPair) -> BTreeMap<String, PqBinding> {
+    fn registry(pair: &HybridKeyPair) -> PqTimeline {
         BTreeMap::from([(
             hex::encode(pair.public().ed),
-            PqBinding { public: pair.public().pq, since: 0 },
+            vec![PqBinding { public: pair.public().pq, since: 0 }],
         )])
     }
 
@@ -1292,7 +1291,7 @@ mod hybrid_commit_tests {
         // the commit's time is 1; the key was registered later, at time 100
         let later = BTreeMap::from([(
             hex::encode(p.public().ed),
-            PqBinding { public: p.public().pq, since: 100 },
+            vec![PqBinding { public: p.public().pq, since: 100 }],
         )]);
         assert_eq!(classical.verify_with(&later).unwrap(), Assurance::Classical);
     }
